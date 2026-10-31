@@ -8,9 +8,12 @@ be served before the proxy gives up.
 from __future__ import annotations
 
 import logging
+import socket
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from homeassistant.components.image import (
@@ -57,6 +60,52 @@ def _normalize(value: str | None) -> str:
     """Upper-case alphanumerics of a vehicle name, for containment checks."""
     return "".join(
         character for character in (value or "").upper() if character.isalnum()
+    )
+
+
+def _is_internal_address(value: str) -> bool:
+    """Return whether an IP literal is not globally routable."""
+    try:
+        return not ip_address(value).is_global
+    except ValueError:
+        return False
+
+
+def _is_local_hostname(host: str) -> bool:
+    """Return whether a hostname names the local machine or network."""
+    normalized = host.lower().rstrip(".")
+    return (
+        not normalized
+        or normalized == "localhost"
+        or normalized.endswith(".localhost")
+        or normalized.endswith(".local")
+    )
+
+
+async def _async_host_is_public(
+    hass: HomeAssistant,
+    host: str,
+    resolver: Any = None,
+) -> bool:
+    """Return whether a hostname is safe to fetch from this Home Assistant."""
+    if not host:
+        return False
+    if _is_internal_address(host):
+        return False
+    if _is_local_hostname(host):
+        return False
+    try:
+        if resolver is None:
+            infos = await hass.async_add_executor_job(
+                socket.getaddrinfo, host, 443, 0, socket.SOCK_STREAM
+            )
+        else:
+            infos = await resolver(host)
+    except OSError:
+        return False
+    addresses = {info[4][0] for info in infos}
+    return bool(addresses) and all(
+        not _is_internal_address(address) for address in addresses
     )
 
 def vehicle_image_asset(
@@ -168,12 +217,27 @@ class MazdaVehicleImage(MazdaEntity, ImageEntity):
         url = self.vehicle.thumbnail_url
         if not url:
             return
+        parsed = urlsplit(url)
+        if parsed.scheme != "https":
+            _LOGGER.debug(
+                "Mazda vehicle image URL for %s is not https; using the "
+                "bundled asset",
+                self._car_id,
+            )
+            return
+        if not await _async_host_is_public(self.hass, parsed.hostname or ""):
+            _LOGGER.debug(
+                "Mazda vehicle image host for %s is local or private; using the "
+                "bundled asset",
+                self._car_id,
+            )
+            return
 
         try:
             response = await self._client.get(
                 url,
                 timeout=API_IMAGE_TIMEOUT,
-                follow_redirects=True,
+                follow_redirects=False,
             )
             response.raise_for_status()
             content_type = valid_image_content_type(

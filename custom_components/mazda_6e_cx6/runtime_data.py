@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
 
+from .charging import ChargingSessionManager
 from .coordinator import MazdaDataUpdateCoordinator
 from .mazda import MazdaClient
 
@@ -14,6 +15,7 @@ class MazdaRuntimeData:
 
     client: MazdaClient
     coordinator: MazdaDataUpdateCoordinator
+    charging: ChargingSessionManager | None = None
 
 
 type MazdaConfigEntry = ConfigEntry[MazdaRuntimeData]

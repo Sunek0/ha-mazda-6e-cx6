@@ -96,8 +96,12 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 
 ### Telemetry
 
-- REST telemetry: battery and range, charging state and currents, remaining charge time, charge
-  limit, charge schedule and plan, doors, windows, climate, seats, tires and lamps.
+- REST telemetry: battery and range, charging state and currents, AC/DC gun flags, remaining
+  charge time, charge limit, charge schedule and plan, doors, windows, climate, seats, tires and
+  lamps. The charging state is the `ChrgSts` enum (`0`-`5`) and only states `3`/`4` count as
+  charging.
+- Charging sessions: the charging sensor exposes the current and last session (start/end time,
+  battery level and range) and the integration reads only charging vehicles every ten minutes.
 - MQTT telemetry for MQTT-backed vehicles through the CA gateway, including the mileage fields.
 - Fuel telemetry on PHEV/range-extender vehicles (fuel level, fuel range and tank capacity); the
   entities are only created when the vehicle reports the fuel capability and its model is not a

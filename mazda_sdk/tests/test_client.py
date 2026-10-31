@@ -29,7 +29,12 @@ from mazda import (
     FLASH_HONK_FLASH_BEE,
     FLASH_HONK_OFF,
 )
-from mazda.mqtt import aes_cbc_encrypt, build_publish_packet, parse_publish
+from mazda.mqtt import (
+    aes_cbc_encrypt,
+    build_publish_packet,
+    normalize_mqtt_params,
+    parse_publish,
+)
 from mazda.client import (
     CAR_CONTROL_REFRESH_THROTTLE_SECONDS,
     MAZDA_REFRESH_THROTTLE_SECONDS,
@@ -937,12 +942,12 @@ async def test_get_vehicle_condition_defaults_for_missing_groups():
     assert condition.doors.locked is True
     assert condition.doors.driver_door_open is False
     assert condition.climate.power_on is None
-    assert condition.climate.steering_wheel_heater_on is False
-    assert condition.climate.steering_wheel_heater_level == 0
+    assert condition.climate.steering_wheel_heater_on is None
+    assert condition.climate.steering_wheel_heater_level is None
     assert condition.windows.front_left_open is False
     assert condition.windows.rear_right_open is False
-    assert condition.seats.front_left.heating_level == 0
-    assert condition.seats.front_right.ventilation_level == 0
+    assert condition.seats.front_left.heating_level is None
+    assert condition.seats.front_right.ventilation_level is None
     assert condition.tires.front_left.pressure_bar is None
     assert condition.tires.rear_right.alarm is False
     assert condition.mileage_yesterday_km is None
@@ -2401,7 +2406,7 @@ async def test_get_vehicle_condition_maps_extended_status_groups():
         "hvac": {
             "insideTemp": 215,
             "outsideTemp": 180,
-            "insideHumidity": 44.5,
+            "insideHumidity": 445,
             "insidePm25": 12,
             "insideAirQualityLevel": 3,
             "defrostStatus": 1,
@@ -2473,6 +2478,38 @@ async def test_get_vehicle_condition_maps_extended_status_groups():
     assert condition.lamps.rear_fog is False
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (0, 0.0),
+        (61, 6.1),
+        (100, 10.0),
+        (453, 45.3),
+        (1000, 100.0),
+        (-5, None),
+        (1001, None),
+        (None, None),
+    ],
+)
+def test_parse_condition_converts_the_humidity_fixed_point_scale(raw, expected):
+    client = _client(lambda request: httpx.Response(200, json={}))
+
+    condition = client.parse_condition({"hvac": {"insideHumidity": raw}}, "car-1")
+
+    assert condition.climate.humidity == expected
+
+
+def test_parse_condition_converts_mqtt_humidity_exactly_once():
+    client = _client(lambda request: httpx.Response(200, json={}))
+
+    for raw, expected in ((61, 6.1), (453, 45.3), (1000, 100.0), (1001, None)):
+        condition = client.parse_condition(
+            normalize_mqtt_params({"innerHumidity": raw}), "car-1"
+        )
+
+        assert condition.climate.humidity == expected
+
+
 @pytest.mark.asyncio
 async def test_get_vehicle_condition_parked_without_gun():
     payload = {
@@ -2513,7 +2550,7 @@ async def test_get_vehicle_condition_maps_connected_guns():
     condition = await client.get_vehicle_condition("test-car-1")
     await client.close()
 
-    assert condition.battery.charger_connected is True
+    assert condition.battery.charger_connected is False
     assert condition.battery.dc_gun_connected is True
 
 
@@ -3365,9 +3402,9 @@ async def test_negative_seat_levels_are_normalized():
     condition = await client.get_vehicle_condition("car-1")
     await client.close()
 
-    assert condition.seats.front_left.heating_level == 0
-    assert condition.seats.front_left.ventilation_level == 0
-    assert condition.seats.rear_left.heating_level == 0
+    assert condition.seats.front_left.heating_level is None
+    assert condition.seats.front_left.ventilation_level is None
+    assert condition.seats.rear_left.heating_level is None
     assert condition.seats.front_right.ventilation_level == 1
 
 
@@ -4034,3 +4071,47 @@ async def test_control_code_state_codes_map_to_command_auth(code):
             await client.check_control_code("1234")
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_vehicle_condition_uses_power_status_for_engine_on():
+    payload = {
+        "vehicleStatus": {"engineSts": 0, "powerStatus": 2},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.engine_on is True
+    assert condition.power_status == 2
+
+
+@pytest.mark.asyncio
+async def test_get_vehicle_condition_maps_ac_gun_and_magnitude_current():
+    payload = {
+        "charge": {
+            "chargeStatus": 3,
+            "acChargeGunConnectStatus": True,
+            "acChargeCurrent": 16.2,
+            "dcChargeCurrent": 0,
+            "chargeCurrent": -16.2,
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.battery.charger_connected is True
+    assert condition.battery.ac_gun_connected is True
+    assert condition.battery.ac_charge_current_a == 16.2
+    assert condition.battery.charge_current_a == 16.2

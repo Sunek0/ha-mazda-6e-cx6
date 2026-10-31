@@ -1,0 +1,28 @@
+# Mazda SDK
+
+> Async Python SDK for the Mazda 6e and CX-6e connected vehicles (the Changan Deepal L07 and S07 twins): CMA gateway REST telemetry, MQTT snapshots and signed remote commands.
+
+Start with the README for installation and a runnable quickstart. Each guide is a step-by-step walkthrough for one developer task; each reference is the exhaustive protocol contract the guides link into. Flows recovered from the app but not validated with a real Mazda account are labelled as unverified.
+
+## Overview
+
+- [Overview and quickstart](README.md): installation, quickstarts and the documentation index
+
+## Guides
+
+- [Authentication](docs/guides/authentication.md): login flows, session persistence and restore, refresh and logout
+- [Telemetry](docs/guides/telemetry.md): vehicles, condition, capabilities, plans and REST/MQTT routing
+- [Remote commands](docs/guides/remote-commands.md): control PIN and token, signing, every command family and result polling
+- [MQTT telemetry](docs/guides/mqtt-telemetry.md): when MQTT applies and the single-use condition exchange
+- [Errors and diagnostics](docs/guides/errors-and-diagnostics.md): exception taxonomy in practice and redacted API logging
+
+## Reference
+
+- [CMA gateway API](docs/reference/api.md): environments, authentication, telemetry, plans, commands, errors
+- [MQTT telemetry protocol](docs/reference/mqtt-telemetry.md): bootstrap, connection options, exchange and parameter mapping
+- [Data models](docs/reference/models.md): every exported Pydantic model with its fields and unknown semantics
+
+## Optional
+
+- [Full documentation, one file](llms-full.txt): the README, guides and references concatenated verbatim
+- [Runnable examples](examples/): login, telemetry and MQTT scripts

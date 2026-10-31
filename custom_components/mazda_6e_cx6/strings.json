@@ -171,6 +171,9 @@
       "charge_current": {
         "name": "Charge current"
       },
+      "charge_mode": {
+        "name": "Charge mode"
+      },
       "ac_charge_current": {
         "name": "AC charge current"
       },
@@ -179,6 +182,9 @@
       },
       "remaining_charge_time": {
         "name": "Remaining charge time"
+      },
+      "remaining_charge_time_formatted": {
+        "name": "Remaining charge time (H:MM)"
       },
       "charge_limit": {
         "name": "Charge limit"
@@ -298,6 +304,9 @@
       },
       "passenger_door_unlocked": {
         "name": "Passenger door unlocked"
+      },
+      "ac_gun_connected": {
+        "name": "AC gun connected"
       },
       "dc_gun_connected": {
         "name": "DC gun connected"

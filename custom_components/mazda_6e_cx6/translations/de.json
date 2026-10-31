@@ -171,6 +171,9 @@
       "charge_current": {
         "name": "Ladestrom"
       },
+      "charge_mode": {
+        "name": "Lademodus"
+      },
       "ac_charge_current": {
         "name": "Wechselstrom-Ladestrom"
       },
@@ -179,6 +182,9 @@
       },
       "remaining_charge_time": {
         "name": "Restladezeit"
+      },
+      "remaining_charge_time_formatted": {
+        "name": "Verbleibende Ladezeit (H:MM)"
       },
       "charge_limit": {
         "name": "Ladelimit"
@@ -298,6 +304,9 @@
       },
       "passenger_door_unlocked": {
         "name": "Beifahrertür entriegelt"
+      },
+      "ac_gun_connected": {
+        "name": "AC-Stecker angeschlossen"
       },
       "dc_gun_connected": {
         "name": "DC-Stecker angeschlossen"

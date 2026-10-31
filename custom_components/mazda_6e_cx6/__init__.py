@@ -6,10 +6,14 @@ from datetime import timedelta
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.httpx_client import get_async_client
+from homeassistant.helpers.storage import Store
 
+from .charging import ChargingSessionManager
 from .mazda import MazdaClient
 from .const import (
+    DOMAIN,
     CONF_COUNTRY,
     CONF_ACCESS_TOKEN,
     CONF_REFRESH_TOKEN,
@@ -34,6 +38,11 @@ from .runtime_data import MazdaConfigEntry, MazdaRuntimeData
 _LOGGER = logging.getLogger(__name__)
 
 
+def _charging_store(hass: HomeAssistant, entry: MazdaConfigEntry) -> Store:
+    """Return the per-entry store of the charging-session tracker."""
+    return Store(hass, 1, f"{DOMAIN}.charging.{entry.entry_id}")
+
+
 def _build_client(hass: HomeAssistant, entry: MazdaConfigEntry) -> MazdaClient:
     """Build the Mazda API client for the entry.
 
@@ -47,7 +56,12 @@ def _build_client(hass: HomeAssistant, entry: MazdaConfigEntry) -> MazdaClient:
         enable_api_logging=bool(entry.options.get(CONF_ENABLE_API_LOGGING, False)),
         httpx_client=get_async_client(hass),
     )
-    client.access_token = entry.data[CONF_ACCESS_TOKEN]
+    access_token = entry.data.get(CONF_ACCESS_TOKEN)
+    if not access_token:
+        raise ConfigEntryAuthFailed(
+            "The stored Mazda session has no access token; sign in again"
+        )
+    client.access_token = access_token
     client.refresh_token = entry.data.get(CONF_REFRESH_TOKEN) or None
     client.cac_token = entry.data.get(CONF_CAC_TOKEN) or None
     client.user_id = entry.data.get(CONF_USER_ID) or None
@@ -124,10 +138,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: MazdaConfigEntry) -> boo
         ),
     )
 
+    charging = ChargingSessionManager(_charging_store(hass, entry))
+    await charging.async_load()
+    coordinator.charging = charging
+
     # Fetch initial data
     await coordinator.async_config_entry_first_refresh()
 
-    entry.runtime_data = MazdaRuntimeData(client=client, coordinator=coordinator)
+    entry.runtime_data = MazdaRuntimeData(
+        client=client,
+        coordinator=coordinator,
+        charging=charging,
+    )
 
     platforms = _platforms(entry)
     _LOGGER.debug(
@@ -154,6 +176,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: MazdaConfigEntry) -> No
     Best-effort: the logout and the client teardown are wrapped so a network
     or configuration failure is only logged and never blocks the removal.
     """
+    await _charging_store(hass, entry).async_remove()
     if not entry.data.get(CONF_ACCESS_TOKEN):
         return
 

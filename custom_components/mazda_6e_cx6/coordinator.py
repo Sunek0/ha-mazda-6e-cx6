@@ -4,7 +4,8 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 
 from homeassistant.config_entries import ConfigEntry
@@ -12,12 +13,15 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .charging import ChargingSessionManager, charging_flag
 from .mazda import (
     CommandResult,
     CommandResultStatus,
     MazdaAPIError,
     MazdaAuthError,
     MazdaClient,
+    MazdaCommandAuthError,
+    MazdaCommandNotReady,
     MazdaError,
     MazdaRateLimitError,
     Vehicle,
@@ -34,6 +38,14 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+@dataclass
+class _OptimisticFieldHold:
+    """One optimistic field waiting for the vehicle to confirm it."""
+
+    expires: float
+    value: Any
+
 _COMMAND_RESULT_INTERVAL = 1.0
 _COMMAND_TIMEOUT = 60.0
 _COMMAND_LOCK_TIMEOUT = 30.0
@@ -42,6 +54,7 @@ _OPTIMISTIC_CONFIRM_TIMEOUT = 15.0
 _CONDITION_FETCH_INTERVAL = 5.0
 _OPTIMISTIC_HOLD_SECONDS = 120.0
 _VEHICLE_REFRESH_INTERVAL = 600.0
+_CHARGING_READ_INTERVAL = 600.0
 _CA_TOKEN_ERROR_CODES = {"APIGW_-1_7_01_004", "APIGW_1_7_02_001"}
 
 
@@ -98,6 +111,160 @@ def _path_set(obj: Any, path: str, value: Any) -> None:
     setattr(obj, parts[-1], value)
 
 
+_ODOMETER_RESET_RATIO = 0.9
+
+_GROUP_KEYS: dict[str, frozenset[str]] = {
+    "doors": frozenset(
+        {
+            "driverDoor",
+            "passengerDoor",
+            "leftRearDoor",
+            "rightRearDoor",
+            "trunk",
+            "hood",
+            "hoodStatus",
+            "driverDoorLock",
+            "passengerDoorLock",
+        }
+    ),
+    "windows": frozenset(
+        {
+            "diverWindow",
+            "passengerWindow",
+            "leftRearWindow",
+            "rightRearWindow",
+        }
+    ),
+    "lamps": frozenset(
+        {
+            "highBeam",
+            "lowBeam",
+            "positionLamp",
+            "frontFoglamp",
+            "rearFoglamp",
+            "turnLndicatorLeft",
+            "turnLndicatorRight",
+        }
+    ),
+    "tires": frozenset(
+        {
+            "lfTyrePressure",
+            "leftFrontTireTemperature",
+            "lfPressureWarning",
+            "rfTyrePressure",
+            "rightFrontTireTemperature",
+            "rfPressureWarning",
+            "lrTyrePressure",
+            "leftRearTireTemperature",
+            "lrPressureWarning",
+            "rrTyrePressure",
+            "rightRearTireTemperature",
+            "rrPressureWarning",
+        }
+    ),
+    "charge": frozenset(
+        {
+            "ChrgSts",
+            "acChargeGunConnectionState",
+            "dcDhargeGunConnectionState",
+            "dcChargeGunConnectionState",
+        }
+    ),
+}
+
+_REST_GROUP_KEYS = {
+    "doors": "door",
+    "windows": "window",
+    "lamps": "lamp",
+    "tires": "tire",
+    "charge": "charge",
+}
+
+
+def _retain_odometer(previous: Any, condition: Any) -> None:
+    """Keep the last odometer when a report would move it backwards."""
+    previous_value = previous.total_odometer_km
+    value = condition.total_odometer_km
+    if previous_value is None:
+        return
+    if value is None:
+        condition.total_odometer_km = previous_value
+        return
+    if value >= previous_value:
+        return
+    previous_timestamp = previous.last_updated_timestamp
+    current_timestamp = condition.last_updated_timestamp
+    if (
+        previous_timestamp is not None
+        and current_timestamp is not None
+        and current_timestamp < previous_timestamp
+    ):
+        condition.total_odometer_km = previous_value
+        return
+    if value >= _ODOMETER_RESET_RATIO * previous_value:
+        condition.total_odometer_km = previous_value
+
+
+def _group_was_reported(condition: VehicleCondition, group: str) -> bool:
+    """Return whether the source payload carried one telemetry group."""
+    mqtt_raw = condition.mqtt_raw_data
+    if mqtt_raw:
+        keys = _GROUP_KEYS.get(group, frozenset())
+        return bool(keys) and any(key in mqtt_raw for key in keys)
+    raw = condition.raw_data or {}
+    return _REST_GROUP_KEYS[group] in raw
+
+
+def _retain_unreported_groups(
+    previous: VehicleCondition,
+    condition: VehicleCondition,
+    pending: set[str] | None = None,
+) -> None:
+    """Keep the last known groups a partial payload did not carry."""
+    group_prefixes = {
+        "doors": "doors.",
+        "windows": "windows.",
+        "lamps": "lamps.",
+        "tires": "tires.",
+    }
+    for group, prefix in group_prefixes.items():
+        if pending and any(path.startswith(prefix) for path in pending):
+            continue
+        if not _group_was_reported(condition, group):
+            setattr(
+                condition,
+                group,
+                getattr(previous, group).model_copy(deep=True),
+            )
+    charge_paths = {
+        "battery.charging_status",
+        "battery.charger_connected",
+        "battery.dc_gun_connected",
+        "battery.ac_gun_connected",
+    }
+    if pending and charge_paths & pending:
+        return
+    if not _group_was_reported(condition, "charge"):
+        condition.battery.charging_status = previous.battery.charging_status
+        condition.battery.charger_connected = previous.battery.charger_connected
+        condition.battery.dc_gun_connected = previous.battery.dc_gun_connected
+        condition.battery.ac_gun_connected = previous.battery.ac_gun_connected
+
+
+def _retain_seat_levels(
+    previous: Any, condition: Any, pending: set[str] | None = None
+) -> None:
+    """Keep the last valid seat levels when a report comes back unknown."""
+    for position in ("front_left", "front_right", "rear_left", "rear_right"):
+        previous_seat = getattr(previous, position)
+        seat = getattr(condition, position)
+        for field in ("heating_level", "ventilation_level"):
+            if pending and f"seats.{position}.{field}" in pending:
+                continue
+            if getattr(seat, field) is None:
+                setattr(seat, field, getattr(previous_seat, field))
+
+
 class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleCondition]]):
     """Class to manage fetching Mazda data from the API."""
 
@@ -120,9 +287,13 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         self.vehicles: list[Vehicle] = []
         self._last_vehicle_refresh: float | None = None
         self._command_locks: dict[str, asyncio.Lock] = {}
-        self._optimistic_holds: dict[str, dict[str, Any]] = {}
+        self._optimistic_holds: dict[str, dict[str, _OptimisticFieldHold]] = {}
+        self._optimistic_pending: dict[str, set[str]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._capabilities: dict[str, VehicleCapabilities | None] = {}
+        self.charging: ChargingSessionManager | None = None
+        self._charging_read_task: asyncio.Task | None = None
+        self._charging_read_stop: asyncio.Event | None = None
 
     async def _async_maybe_refresh_vehicles(self) -> None:
         """Refresh the account vehicle list and reload when it changed.
@@ -168,14 +339,30 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         await self._async_maybe_refresh_vehicles()
 
         data: dict[str, VehicleCondition] = {}
+        failures: list[tuple[str, MazdaError]] = []
         for vehicle in self.vehicles:
-            await self._async_maybe_fetch_capabilities(vehicle)
-            condition = await self._async_fetch_condition(vehicle.car_id)
-            condition = await self._overlay_app_comfort(vehicle, condition)
-            data[vehicle.car_id] = self._apply_optimistic_hold(
-                vehicle.car_id, condition
-            )
+            try:
+                await self._async_maybe_fetch_capabilities(vehicle)
+                condition = await self._async_fetch_condition(vehicle.car_id)
+                condition = await self._overlay_app_comfort(vehicle, condition)
+                data[vehicle.car_id] = self._apply_optimistic_hold(
+                    vehicle.car_id, condition
+                )
+            except (MazdaRateLimitError, MazdaAuthError):
+                raise
+            except MazdaError as err:
+                failures.append((vehicle.car_id, err))
+                previous = (self.data or {}).get(vehicle.car_id)
+                if previous is not None:
+                    data[vehicle.car_id] = previous
+                _LOGGER.warning(
+                    "Mazda condition fetch failed for %s: %s",
+                    vehicle.car_id,
+                    err,
+                )
 
+        if not data and failures:
+            raise failures[-1][1]
         return data
 
     async def _async_maybe_fetch_capabilities(self, vehicle: Vehicle) -> None:
@@ -241,6 +428,36 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
             value is None for value in condition.fuel.model_dump().values()
         ):
             condition.fuel = app_condition.fuel
+        app_charge = raw.get("charge") or {}
+        mqtt_raw = condition.mqtt_raw_data or {}
+        if (
+            not any(
+                key in mqtt_raw
+                for key in (
+                    "acChargeGunConnectionState",
+                    "dcDhargeGunConnectionState",
+                    "dcChargeGunConnectionState",
+                )
+            )
+            and condition.battery.charging_status in (None, "0")
+            and app_charge.get("chargeConStatus") is not None
+        ):
+            condition.battery.charger_connected = (
+                app_condition.battery.charger_connected
+            )
+        if (
+            not any(
+                key in mqtt_raw
+                for key in (
+                    "dcDhargeGunConnectionState",
+                    "dcChargeGunConnectionState",
+                )
+            )
+            and app_charge.get("dcChargeGunConnectStatus") is not None
+        ):
+            condition.battery.dc_gun_connected = (
+                app_condition.battery.dc_gun_connected
+            )
         return condition
 
     def _register_optimistic_hold(
@@ -248,40 +465,58 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
     ) -> None:
         """Remember the fields a command changed so reports cannot revert them."""
         changes = _diff_paths(before, after)
-        if changes:
-            self._optimistic_holds[vehicle_id] = {
-                "expires": time.monotonic() + _OPTIMISTIC_HOLD_SECONDS,
-                "values": changes,
-            }
+        if not changes:
+            return
+        expires = time.monotonic() + _OPTIMISTIC_HOLD_SECONDS
+        hold = self._optimistic_holds.setdefault(vehicle_id, {})
+        for path, value in changes.items():
+            hold[path] = _OptimisticFieldHold(expires, value)
+        self._optimistic_pending.setdefault(vehicle_id, set()).update(changes)
 
     def _apply_optimistic_hold(
         self, vehicle_id: str, condition: VehicleCondition
     ) -> VehicleCondition:
         """Keep the optimistic values until the vehicle confirms them.
 
-        The car applies commands with a delay (and the account is rate limited),
-        so reports generated before the command took effect would otherwise
-        revert the entity to the previous value.
+        Each field has its own window: a value the vehicle never confirms
+        expires when that window closes, and its unconfirmed mark keeps the
+        previous-condition merge from restoring it. A report that carries the
+        field clears the mark.
         """
         hold = self._optimistic_holds.get(vehicle_id)
-        if hold is None:
-            return condition
-        if time.monotonic() >= hold["expires"]:
-            self._optimistic_holds.pop(vehicle_id, None)
-            return condition
-        remaining: dict[str, Any] = {}
-        for path, value in hold["values"].items():
-            try:
-                if _path_get(condition, path) == value:
+        masked: set[str] = set()
+        if hold is not None:
+            now = time.monotonic()
+            remaining: dict[str, _OptimisticFieldHold] = {}
+            for path, entry in hold.items():
+                if now >= entry.expires:
                     continue
-                _path_set(condition, path, value)
-            except AttributeError:
-                continue
-            remaining[path] = value
-        if remaining:
-            hold["values"] = remaining
-        else:
-            self._optimistic_holds.pop(vehicle_id, None)
+                try:
+                    if _path_get(condition, path) == entry.value:
+                        continue
+                    _path_set(condition, path, entry.value)
+                except AttributeError:
+                    self._optimistic_pending.get(vehicle_id, set()).discard(path)
+                    continue
+                self._optimistic_pending.setdefault(vehicle_id, set()).add(path)
+                remaining[path] = entry
+                masked.add(path)
+            if remaining:
+                self._optimistic_holds[vehicle_id] = remaining
+            else:
+                self._optimistic_holds.pop(vehicle_id, None)
+        pending = self._optimistic_pending.get(vehicle_id)
+        if pending:
+            for path in list(pending):
+                if path in masked:
+                    continue
+                try:
+                    if _path_get(condition, path) is not None:
+                        pending.discard(path)
+                except AttributeError:
+                    pending.discard(path)
+            if not pending:
+                self._optimistic_pending.pop(vehicle_id, None)
         return condition
 
     async def _async_fetch_condition(self, vehicle_id: str) -> VehicleCondition:
@@ -295,7 +530,9 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                     vehicle_id, vin=vehicle.vin
                 )
                 return self._merge_condition(vehicle_id, condition)
-            except MazdaAPIError as err:
+            except (MazdaRateLimitError, MazdaAuthError):
+                raise
+            except MazdaError as err:
                 if getattr(err, "code", None) in _CA_TOKEN_ERROR_CODES and (
                     await self._async_refresh_session_for_mqtt(err)
                 ):
@@ -304,7 +541,9 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                             vehicle_id, vin=vehicle.vin
                         )
                         return self._merge_condition(vehicle_id, condition)
-                    except MazdaAPIError as retry_err:
+                    except (MazdaRateLimitError, MazdaAuthError):
+                        raise
+                    except MazdaError as retry_err:
                         err = retry_err
                 _LOGGER.warning(
                     "Mazda MQTT telemetry unavailable for %s (%s); using the "
@@ -341,8 +580,31 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         poll, discarding optimistic command feedback.
         """
         previous = (self.data or {}).get(vehicle_id)
-        if previous is not None and condition.climate.power_on is None:
-            condition.climate.power_on = previous.climate.power_on
+        if previous is not None:
+            pending = self._optimistic_pending.get(vehicle_id)
+
+            def keep(path: str) -> bool:
+                return pending is None or path not in pending
+
+            if condition.climate.power_on is None and keep("climate.power_on"):
+                condition.climate.power_on = previous.climate.power_on
+            if condition.climate.steering_wheel_heater_on is None and keep(
+                "climate.steering_wheel_heater_on"
+            ):
+                condition.climate.steering_wheel_heater_on = (
+                    previous.climate.steering_wheel_heater_on
+                )
+            if condition.climate.steering_wheel_heater_level is None and keep(
+                "climate.steering_wheel_heater_level"
+            ):
+                condition.climate.steering_wheel_heater_level = (
+                    previous.climate.steering_wheel_heater_level
+                )
+            if condition.climate.defrost_on is None and keep("climate.defrost_on"):
+                condition.climate.defrost_on = previous.climate.defrost_on
+            _retain_unreported_groups(previous, condition, pending)
+            _retain_odometer(previous, condition)
+            _retain_seat_levels(previous.seats, condition.seats, pending)
         return condition
 
     @staticmethod
@@ -474,6 +736,10 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         """
         try:
             return await action()
+        except (MazdaCommandAuthError, MazdaCommandNotReady):
+            # A command PIN rejection or a not-ready command is not a session
+            # problem: replaying it can consume a second PIN attempt.
+            raise
         except MazdaAuthError:
             if not await self._async_refresh_tokens(force=True):
                 raise
@@ -517,20 +783,146 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         """Fetch data from the Mazda API."""
         await self._async_maybe_refresh_tokens()
         try:
-            return await self._async_fetch()
+            data = await self._async_fetch()
         except MazdaRateLimitError as err:
             self._raise_rate_limited(err)
         except MazdaAuthError as err:
             _LOGGER.warning("Mazda authentication failed, attempting token refresh")
             if await self._async_refresh_tokens(force=True):
                 try:
-                    return await self._async_fetch()
+                    data = await self._async_fetch()
+                except MazdaRateLimitError as retry_err:
+                    self._raise_rate_limited(retry_err)
+                except MazdaAuthError as retry_err:
+                    raise ConfigEntryAuthFailed(
+                        "Authentication token expired"
+                    ) from retry_err
                 except MazdaError as retry_err:
-                    raise ConfigEntryAuthFailed("Authentication token expired") from retry_err
-            raise ConfigEntryAuthFailed("Authentication token expired") from err
+                    raise UpdateFailed(
+                        f"Error fetching Mazda data after token refresh: {retry_err}"
+                    ) from retry_err
+            else:
+                raise ConfigEntryAuthFailed("Authentication token expired") from err
         except MazdaError as err:
             _LOGGER.error("Error communicating with Mazda API: %s", err)
             raise UpdateFailed(f"Error fetching Mazda data: {err}") from err
+        self._track_charging(data)
+        self._sync_charging_read(data)
+        return data
+
+    def _track_charging(self, data: dict[str, VehicleCondition]) -> None:
+        """Feed one telemetry snapshot into the charging-session tracker."""
+        if self.charging is None:
+            return
+        now = datetime.now(UTC)
+        for car_id, condition in data.items():
+            self.charging.apply(
+                car_id,
+                charging_flag(condition),
+                condition.battery.soc_percentage,
+                condition.battery.remaining_range_km,
+                now,
+            )
+
+    @staticmethod
+    def _charging_vehicle_ids(
+        data: dict[str, VehicleCondition],
+    ) -> list[str]:
+        """Return the vehicles that currently report an active charge."""
+        return [
+            car_id
+            for car_id, condition in data.items()
+            if charging_flag(condition) is True
+        ]
+
+    def _sync_charging_read(
+        self, data: dict[str, VehicleCondition], *, start: bool = True
+    ) -> None:
+        """Start, keep or stop the charging refresh loop."""
+        charging = self._charging_vehicle_ids(data)
+        current = asyncio.current_task()
+        if not charging:
+            stop = self._charging_read_stop
+            if stop is not None:
+                stop.set()
+            task = self._charging_read_task
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+            if task is not current:
+                self._charging_read_task = None
+                self._charging_read_stop = None
+            return
+
+        task = self._charging_read_task
+        if not start or (task is not None and not task.done()):
+            return
+        self._charging_read_stop = asyncio.Event()
+        self._charging_read_task = self.entry.async_create_background_task(
+            self.hass,
+            self._async_charging_read_loop(),
+            "mazda charging read",
+        )
+        _LOGGER.debug(
+            "Mazda charging read loop started for %s",
+            ", ".join(charging),
+        )
+
+    async def _async_charging_read_loop(self) -> None:
+        """Read the charging vehicles every 10 minutes until charging ends."""
+        stop = self._charging_read_stop
+        if stop is None:
+            return
+        try:
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(
+                        stop.wait(), timeout=_CHARGING_READ_INTERVAL
+                    )
+                    return
+                except asyncio.TimeoutError:
+                    pass
+
+                charging = self._charging_vehicle_ids(self.data or {})
+                if not charging:
+                    return
+                for vehicle_id in charging:
+                    try:
+                        condition = await self._async_fetch_condition(vehicle_id)
+                        await self._async_apply_condition(vehicle_id, condition)
+                    except (MazdaError, HomeAssistantError) as err:
+                        _LOGGER.warning(
+                            "Mazda charging read failed for %s: %s",
+                            vehicle_id,
+                            err,
+                        )
+                    except Exception:  # noqa: BLE001 - one read must not kill the loop
+                        _LOGGER.exception(
+                            "Mazda charging read failed unexpectedly for %s",
+                            vehicle_id,
+                        )
+                    if stop.is_set():
+                        return
+        finally:
+            if self._charging_read_task is asyncio.current_task():
+                self._charging_read_task = None
+                self._charging_read_stop = None
+
+    async def _async_apply_condition(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Merge and publish one fresh vehicle condition."""
+        condition = self._merge_condition(vehicle_id, condition)
+        vehicle = next(
+            (item for item in self.vehicles if item.car_id == vehicle_id), None
+        )
+        if vehicle is not None:
+            condition = await self._overlay_app_comfort(vehicle, condition)
+        condition = self._apply_optimistic_hold(vehicle_id, condition)
+        data = dict(self.data or {})
+        data[vehicle_id] = condition
+        self._track_charging(data)
+        self._sync_charging_read(data, start=False)
+        self.async_set_updated_data(data)
 
     def _vehicle_command_lock(self, vehicle_id: str) -> asyncio.Lock:
         """Return the per-vehicle command lock, creating it on first use."""

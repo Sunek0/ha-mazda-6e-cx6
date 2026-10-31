@@ -92,6 +92,7 @@ from .models import (
     WindowsCondition,
 )
 from .mqtt import (
+    CHARGE_STATE_NOT_CHARGING,
     CHARGE_TIME_SENTINEL,
     MQTT_CONNACK_REASONS,
     MQTT_DEFAULT_KEEPALIVE,
@@ -103,6 +104,8 @@ from .mqtt import (
     build_puback_packet,
     build_publish_packet,
     build_subscribe_packet,
+    charge_currents,
+    clean_charge_current_magnitude,
     condition_request_payload,
     config_mqtt_identity,
     login_request_payload,
@@ -110,6 +113,7 @@ from .mqtt import (
     normalize_mqtt_params,
     parse_connack,
     parse_publish,
+    parse_suback,
     read_packet,
     read_packet_with_keepalive,
     resolve_mqtt_topics,
@@ -164,12 +168,28 @@ CAR_CONTROL_REFRESH_THROTTLE_SECONDS = 3300.0
 MAZDA_MQTT_TOKEN_TTL_SECONDS = 60.0
 
 
-def _is_auth_failure(code: Any) -> bool:
+def _is_auth_failure(code: Any, message: Any = None) -> bool:
+    """Return whether an API failure is an invalidated/expired session.
+
+    Some gateway rejections carry no recognised code and only say that the
+    token was invalidated; those become auth failures so the coordinator can
+    refresh once. A command ``rcToken`` wording is handled by the command flow
+    and is never treated as a session failure.
+    """
     code_str = str(code)
-    return (
+    if (
         "AUTH" in code_str.upper()
         or code_str.startswith("401")
         or code_str in _AUTH_ERROR_CODES
+    ):
+        return True
+    if message is None:
+        return False
+    lowered = str(message).lower()
+    if "rctoken" in lowered:
+        return False
+    return "token" in lowered and any(
+        marker in lowered for marker in ("invalid", "invalidated", "expired", "caduc")
     )
 
 
@@ -199,6 +219,19 @@ def _as_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _humidity_percent(value: Any) -> Optional[float]:
+    """Return the cabin humidity as a percentage.
+
+    The API reports ``insideHumidity`` as a fixed-point integer from 0 to 1000
+    with one implied decimal: ``453`` means 45.3 %. Values outside that range,
+    or non-numeric values, are unknown.
+    """
+    humidity = _as_float(value)
+    if humidity is None or not 0 <= humidity <= 1000:
+        return None
+    return round(humidity / 10, 1)
 
 
 def _fuel_range_km(fuel: dict[str, Any]) -> Optional[int]:
@@ -239,10 +272,19 @@ def _is_charge_connection(value: Any) -> bool:
 
     The app reports ``0`` and ``1`` for "not connected" and higher values for
     the connected states (a charging AC gun reports ``3``); an absent value is
-    not connected. Verified on a parked car reporting ``0`` with nothing
-    plugged in.
+    not connected. Normalized MQTT payloads carry booleans, which are trusted
+    directly. Verified on a parked car reporting ``0`` with nothing plugged in.
     """
+    if isinstance(value, bool):
+        return value
     return _as_int(value) not in (None, 0, 1)
+
+
+def _gun_connected(value: Any) -> Optional[bool]:
+    """Return the tri-state gun flag, keeping an absent value unknown."""
+    if value is None:
+        return None
+    return _is_charge_connection(value)
 
 
 def _to_millis(value: Any) -> Optional[int]:
@@ -284,6 +326,7 @@ class MazdaClient:
         tsp_token_source: str = "access",
         environment: str = DEFAULT_MAZDA_ENVIRONMENT,
         mqtt_config_fallback: bool = True,
+        mqtt_config_ttl: float = 660.0,
         mqtt_token_ttl: float = MAZDA_MQTT_TOKEN_TTL_SECONDS,
         mqtt_client_id: Optional[str] = None,
         mqtt_username: Optional[str] = None,
@@ -318,6 +361,8 @@ class MazdaClient:
         self.app_id = environment_config.app_id
         self._gateway_prefix = environment_config.gateway_prefix
         self.mqtt_config_fallback = mqtt_config_fallback
+        self.mqtt_config_ttl = mqtt_config_ttl
+        self._mqtt_config_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self.mqtt_token_ttl = mqtt_token_ttl
         self._mqtt_token: Optional[str] = None
         self._mqtt_token_expires_at: float = 0.0
@@ -494,6 +539,7 @@ class MazdaClient:
                 url=url,
                 content=body,
                 headers=headers,
+                timeout=self.timeout,
             )
         except httpx.RequestError as exc:
             logger.error("Network error requesting %s: %s", url, exc)
@@ -564,7 +610,7 @@ class MazdaClient:
                     "Remote command signing was rejected; log in again to register "
                     "a new command-signing key."
                 )
-            if _is_auth_failure(code):
+            if _is_auth_failure(code, msg):
                 raise MazdaAuthError(f"Authentication failed: {code} {msg}")
             detail = f"{code} {msg}" if code is not None else msg
             raise MazdaAPIError(
@@ -744,6 +790,7 @@ class MazdaClient:
             self.rc_token = None
             self.access_token_expires_at = None
             self._invalidate_mqtt_token()
+            self._invalidate_mqtt_config()
 
     @staticmethod
     def _jwt_expiry(token: Optional[str]) -> Optional[int]:
@@ -816,7 +863,9 @@ class MazdaClient:
                     "Refresh response did not contain an access token."
                 )
 
+            previous_access_token = self.access_token
             self.access_token = str(data["token"])
+            rotated = self.access_token != previous_access_token
             self.refresh_token = data.get("refreshToken") or self.refresh_token
             self.cac_token = data.get("cacToken") or self.cac_token
             self.access_token_expires_at = self._jwt_expiry(self.access_token)
@@ -826,7 +875,12 @@ class MazdaClient:
             self._log_session_fields()
             self._invalidate_mqtt_token()
 
-            if data.get("cacToken"):
+            if not rotated:
+                logger.debug(
+                    "Mazda token refresh returned the same access token; keeping "
+                    "the refresh window"
+                )
+            elif data.get("cacToken"):
                 logger.info("Mazda token refresh returned a new CAC token")
             else:
                 logger.warning(
@@ -999,15 +1053,21 @@ class MazdaClient:
             parsed = _as_float(value)
             return parsed / 10 if parsed is not None else None
 
-        def _level(value: Any) -> int:
+        def _level(value: Any) -> Optional[int]:
             level = _as_int(value)
-            return level if level is not None and level > 0 else 0
+            return level if level is not None and 0 <= level <= 3 else None
 
         charge_status = charge.get("chargeStatus")
-        if charge_status not in (None, 0):
+        parsed_status = _as_int(charge_status)
+        con_status = charge.get("chargeConStatus")
+        if parsed_status == CHARGE_STATE_NOT_CHARGING:
+            charger_connected = False
+        elif parsed_status in (1, 2, 3, 4, 5):
             charger_connected = True
+        elif isinstance(con_status, bool):
+            charger_connected = con_status
         else:
-            charger_connected = _is_charge_connection(charge.get("chargeConStatus"))
+            charger_connected = _is_charge_connection(con_status)
 
         doors = door.get("doors") or []
 
@@ -1030,6 +1090,16 @@ class MazdaClient:
         if remaining_charge_time == CHARGE_TIME_SENTINEL:
             remaining_charge_time = None
 
+        ac_current, dc_current, active_current = charge_currents(
+            charge.get("acChargeCurrent"),
+            charge.get("dcChargeCurrent"),
+            parsed_status,
+        )
+        if active_current is None and charge.get("chargeCurrent") is not None:
+            active_current = clean_charge_current_magnitude(
+                charge.get("chargeCurrent"), "charge.chargeCurrent"
+            )
+
         battery = BatteryCondition(
             soc_percentage=_as_int(status.get("soc")),
             remaining_range_km=_as_int(status.get("drvMileage")),
@@ -1038,9 +1108,12 @@ class MazdaClient:
             dc_gun_connected=_is_charge_connection(
                 charge.get("dcChargeGunConnectStatus")
             ),
-            charge_current_a=_as_float(charge.get("chargeCurrent")),
-            ac_charge_current_a=_as_float(charge.get("acChargeCurrent")),
-            dc_charge_current_a=_as_float(charge.get("dcChargeCurrent")),
+            ac_gun_connected=_gun_connected(
+                charge.get("acChargeGunConnectStatus")
+            ),
+            charge_current_a=active_current,
+            ac_charge_current_a=ac_current,
+            dc_charge_current_a=dc_current,
             remaining_charge_time_min=remaining_charge_time,
             charge_limit_percent=_as_int(charge.get("maxSocPercent")),
             charge_schedule_enabled=_charge_plan_enabled(charge_plan),
@@ -1148,13 +1221,23 @@ class MazdaClient:
             target_temperature_c=target_temp / 10 if target_temp is not None else None,
             inside_temperature_c=_tenths(hvac.get("insideTemp")),
             outside_temperature_c=_tenths(hvac.get("outsideTemp")),
-            humidity=_as_float(hvac.get("insideHumidity")),
+            humidity=_humidity_percent(hvac.get("insideHumidity")),
             inside_pm25=_as_float(hvac.get("insidePm25")),
             air_quality_level=_as_int(hvac.get("insideAirQualityLevel")),
-            defrost_on=hvac.get("defrostStatus") not in (None, 0),
+            defrost_on=(
+                hvac.get("defrostStatus") not in (None, 0)
+                if hvac.get("defrostStatus") is not None
+                else None
+            ),
             fan_level=_as_int(hvac.get("fanLevel")),
-            steering_wheel_heater_on=steering_heater not in (None, 0),
-            steering_wheel_heater_level=_as_int(status.get("steeringWheelHeaterLevel")) or 0,
+            steering_wheel_heater_on=(
+                steering_heater not in (None, 0)
+                if steering_heater is not None
+                else None
+            ),
+            steering_wheel_heater_level=_as_int(
+                status.get("steeringWheelHeaterLevel")
+            ),
         )
 
         lamps = LampsCondition(
@@ -1172,6 +1255,12 @@ class MazdaClient:
             if raw.get("lastUpdatedAt") is not None
             else status.get("lastUpdatedAt")
         )
+        power_status = _as_int(status.get("powerStatus"))
+        engine_on = (
+            power_status not in (None, 0)
+            if power_status is not None
+            else _as_int(status.get("engineSts")) not in (None, 0)
+        )
 
         return VehicleCondition(
             car_id=vehicle_id,
@@ -1186,9 +1275,9 @@ class MazdaClient:
                 else None
             ),
             epb_status=_as_int(status.get("epbSts")),
-            power_status=_as_int(status.get("powerStatus")),
+            power_status=power_status,
             vehicle_status=_as_int(status.get("status")),
-            engine_on=_as_int(status.get("engineSts")) not in (None, 0),
+            engine_on=engine_on,
             connected=(
                 status.get("connectStatus") == 1
                 if status.get("connectStatus") is not None
@@ -1212,7 +1301,18 @@ class MazdaClient:
         return (vehicle.protocol_type or "").upper() == "MQTT"
 
     async def get_mqtt_config(self, vehicle_id: str) -> dict[str, Any]:
-        """Fetch the CA gateway MQTT connection configuration for a vehicle."""
+        """Fetch the CA gateway MQTT connection configuration for a vehicle.
+
+        The per-vehicle connection config changes rarely, so it is reused within
+        ``mqtt_config_ttl`` (660 s by default) to avoid one CA request per poll.
+        A failed fetch, logout or rejected CONNACK clears the cached value.
+        """
+        cached = self._mqtt_config_cache.get(vehicle_id)
+        if cached is not None:
+            expires_at, value = cached
+            if time.monotonic() < expires_at:
+                return value
+            self._mqtt_config_cache.pop(vehicle_id, None)
         payload = {
             "deviceId": self.device_id,
             "carId": vehicle_id,
@@ -1229,7 +1329,7 @@ class MazdaClient:
             )
         except MazdaRateLimitError:
             raise
-        except MazdaAPIError as exc:
+        except (MazdaAPIError, MazdaAuthError) as exc:
             if not self.mqtt_config_fallback:
                 raise
             logger.warning(
@@ -1242,8 +1342,17 @@ class MazdaClient:
                 base_url=self.ca_base_url,
             )
         if not isinstance(data, dict):
+            self._mqtt_config_cache.pop(vehicle_id, None)
             raise MazdaAPIError("Unexpected MQTT configuration response.")
+        self._mqtt_config_cache[vehicle_id] = (
+            time.monotonic() + self.mqtt_config_ttl,
+            data,
+        )
         return data
+
+    def _invalidate_mqtt_config(self) -> None:
+        """Drop the cached MQTT connection configurations."""
+        self._mqtt_config_cache.clear()
 
     def _invalidate_mqtt_token(self) -> None:
         """Drop the cached MQTT auth token (rejected, or the session changed)."""
@@ -1315,7 +1424,7 @@ class MazdaClient:
         logger.debug(
             "MQTT unmapped parameters: %s",
             json.dumps(
-                {key: params[key] for key in sorted(unmapped)},
+                {key: redact_for_log(params[key]) for key in sorted(unmapped)},
                 ensure_ascii=False,
                 sort_keys=True,
                 default=str,
@@ -1419,6 +1528,7 @@ class MazdaClient:
                 # A rejected token must not survive the reuse window; force a
                 # fresh fetch on the next attempt.
                 self._invalidate_mqtt_token()
+                self._invalidate_mqtt_config()
                 raise MazdaAPIError(
                     "MQTT broker rejected connection: "
                     f"reason code {reason_code} ({reason})"
@@ -1426,7 +1536,16 @@ class MazdaClient:
 
             writer.write(build_subscribe_packet(1, sorted(set(resolved.subscriptions))))
             await writer.drain()
-            await asyncio.wait_for(read_packet(reader), timeout=self.timeout)
+            first, body = await asyncio.wait_for(
+                read_packet(reader), timeout=self.timeout
+            )
+            packet_id, reasons = parse_suback(first, body)
+            if packet_id != 1 or not reasons or any(
+                reason >= 0x80 for reason in reasons
+            ):
+                raise MazdaAPIError(
+                    "MQTT broker did not acknowledge the subscription."
+                )
 
             login_req_id = new_request_id(login_did)
             writer.write(
@@ -1457,7 +1576,10 @@ class MazdaClient:
                     break
                 if first >> 4 != 3:
                     continue
-                topic, payload, packet_id = parse_publish(first, body)
+                try:
+                    topic, payload, packet_id = parse_publish(first, body)
+                except (ValueError, json.JSONDecodeError):
+                    continue
                 if packet_id is not None:
                     writer.write(build_puback_packet(packet_id))
                     await writer.drain()

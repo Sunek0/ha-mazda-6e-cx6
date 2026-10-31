@@ -17,6 +17,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN, MANUFACTURER, DEFAULT_MODEL
 from .coordinator import MazdaDataUpdateCoordinator
 from .mazda import MazdaClient
+from .mazda.mqtt import charge_is_active
 from .runtime_data import MazdaConfigEntry
 from .vehicle_model import seat_supported
 
@@ -208,7 +209,19 @@ def _charging(condition: Any, vehicle: Any) -> bool | None:
     status = condition.battery.charging_status
     if status is None:
         return None
-    return str(status) not in ("0", "None")
+    return charge_is_active(status)
+
+
+def _seat_level_on(position: str, field: str) -> Callable[[Any, Any], bool | None]:
+    """Return a value function for a seat function whose level may be unknown."""
+
+    def _value(condition: Any, vehicle: Any) -> bool | None:
+        level = getattr(getattr(condition.seats, position), field)
+        if level is None or not 0 <= level <= 3:
+            return None
+        return level > 0
+
+    return _value
 
 def _not_locked(value: bool | None) -> bool | None:
     return None if value is None else not value
@@ -342,6 +355,13 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         icon="mdi:car-door-lock",
     ),
     MazdaBinarySensorDescription(
+        key="ac_gun_connected",
+        name="AC Gun Connected",
+        value_fn=lambda cond, vehicle: cond.battery.ac_gun_connected,
+        device_class=BinarySensorDeviceClass.PLUG,
+        icon="mdi:ev-plug-type2",
+    ),
+    MazdaBinarySensorDescription(
         key="dc_gun_connected",
         name="DC Gun Connected",
         value_fn=lambda cond, vehicle: cond.battery.dc_gun_connected,
@@ -365,42 +385,42 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
     MazdaBinarySensorDescription(
         key="front_left_seat_heating",
         name="Front Left Seat Heating",
-        value_fn=lambda cond, vehicle: cond.seats.front_left.heating_level > 0,
+        value_fn=_seat_level_on("front_left", "heating_level"),
         device_class=BinarySensorDeviceClass.HEAT,
         icon="mdi:car-seat-heater",
     ),
     MazdaBinarySensorDescription(
         key="front_right_seat_heating",
         name="Front Right Seat Heating",
-        value_fn=lambda cond, vehicle: cond.seats.front_right.heating_level > 0,
+        value_fn=_seat_level_on("front_right", "heating_level"),
         device_class=BinarySensorDeviceClass.HEAT,
         icon="mdi:car-seat-heater",
     ),
     MazdaBinarySensorDescription(
         key="rear_left_seat_heating",
         name="Rear Left Seat Heating",
-        value_fn=lambda cond, vehicle: cond.seats.rear_left.heating_level > 0,
+        value_fn=_seat_level_on("rear_left", "heating_level"),
         device_class=BinarySensorDeviceClass.HEAT,
         icon="mdi:car-seat-heater",
     ),
     MazdaBinarySensorDescription(
         key="rear_right_seat_heating",
         name="Rear Right Seat Heating",
-        value_fn=lambda cond, vehicle: cond.seats.rear_right.heating_level > 0,
+        value_fn=_seat_level_on("rear_right", "heating_level"),
         device_class=BinarySensorDeviceClass.HEAT,
         icon="mdi:car-seat-heater",
     ),
     MazdaBinarySensorDescription(
         key="front_left_seat_ventilation",
         name="Front Left Seat Ventilation",
-        value_fn=lambda cond, vehicle: cond.seats.front_left.ventilation_level > 0,
+        value_fn=_seat_level_on("front_left", "ventilation_level"),
         device_class=None,
         icon="mdi:car-seat-cooler",
     ),
     MazdaBinarySensorDescription(
         key="front_right_seat_ventilation",
         name="Front Right Seat Ventilation",
-        value_fn=lambda cond, vehicle: cond.seats.front_right.ventilation_level > 0,
+        value_fn=_seat_level_on("front_right", "ventilation_level"),
         device_class=None,
         icon="mdi:car-seat-cooler",
     ),
@@ -433,3 +453,13 @@ class MazdaBinarySensor(MazdaBaseBinarySensor):
         if not cond:
             return None
         return self.entity_description.value_fn(cond, self.vehicle)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose the tracked charging sessions on the charging sensor."""
+        if self.entity_description.key != "charging":
+            return None
+        manager = getattr(self.coordinator, "charging", None)
+        if manager is None:
+            return None
+        return manager.attributes(self._car_id) or None

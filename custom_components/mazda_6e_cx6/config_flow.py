@@ -305,7 +305,21 @@ class MazdaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await client.close()
                     return self.async_abort(reason="already_configured")
 
-        vehicle: Vehicle = vehicles[0]
+        if self.source == config_entries.SOURCE_REAUTH:
+            configured = self._get_reauth_entry().data.get(CONF_VEHICLE_ID)
+            vehicle = next(
+                (candidate for candidate in vehicles if candidate.car_id == configured),
+                None,
+            )
+            if vehicle is None:
+                await client.close()
+                return self.async_show_form(
+                    step_id=step_id,
+                    data_schema=vol.Schema({vol.Required("auth_code"): str}),
+                    errors={"base": "wrong_account"},
+                )
+        else:
+            vehicle = vehicles[0]
         data_updates = {
             CONF_ACCESS_TOKEN: token.access_token,
             CONF_REFRESH_TOKEN: token.refresh_token or "",
@@ -322,13 +336,6 @@ class MazdaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if self.source == config_entries.SOURCE_REAUTH:
             entry = self._get_reauth_entry()
-            configured = entry.data.get(CONF_VEHICLE_ID)
-            if configured and vehicle.car_id != configured:
-                return self.async_show_form(
-                    step_id=step_id,
-                    data_schema=vol.Schema({vol.Required("auth_code"): str}),
-                    errors={"base": "wrong_account"},
-                )
             return self.async_update_reload_and_abort(
                 entry, data_updates=data_updates, reason="reauth_successful"
             )

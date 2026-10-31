@@ -171,6 +171,9 @@
       "charge_current": {
         "name": "Courant de charge"
       },
+      "charge_mode": {
+        "name": "Mode de charge"
+      },
       "ac_charge_current": {
         "name": "Courant de charge CA"
       },
@@ -179,6 +182,9 @@
       },
       "remaining_charge_time": {
         "name": "Temps de charge restant"
+      },
+      "remaining_charge_time_formatted": {
+        "name": "Temps de charge restant (H:MM)"
       },
       "charge_limit": {
         "name": "Limite de charge"
@@ -298,6 +304,9 @@
       },
       "passenger_door_unlocked": {
         "name": "Porte passager déverrouillée"
+      },
+      "ac_gun_connected": {
+        "name": "Pistolet AC connecté"
       },
       "dc_gun_connected": {
         "name": "Pistolet DC connecté"

@@ -33,6 +33,15 @@ from .const import (
 )
 from .coordinator import MazdaDataUpdateCoordinator
 from .mazda import MazdaClient
+from .mazda.mqtt import (
+    CHARGE_STATE_AC_CHARGING,
+    CHARGE_STATE_AC_CONNECTED,
+    CHARGE_STATE_CHARGE_STOPPED,
+    CHARGE_STATE_DC_CHARGING,
+    CHARGE_STATE_DC_CONNECTED,
+    CHARGE_STATE_NOT_CHARGING,
+    charge_state,
+)
 from .runtime_data import MazdaConfigEntry
 from .vehicle_model import seat_supported, supports_fuel
 
@@ -42,6 +51,29 @@ PARALLEL_UPDATES = 0
 
 # Fuel sensors exist only for fuel vehicles (see supports_fuel).
 FUEL_SENSOR_KEYS = frozenset({"fuel_level", "fuel_range", "fuel_tank_capacity"})
+
+
+def format_hours_minutes(minutes: int | None) -> str | None:
+    """Format reported minutes as ``H:MM``, or None when there is no estimate."""
+    if minutes is None:
+        return None
+    total = max(0, int(minutes))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _charge_mode(condition: Any, vehicle: Any) -> str | None:
+    """Return ``ac``/``dc`` while connected or charging, else unknown."""
+    state = charge_state(condition.battery.charging_status)
+    if state in (CHARGE_STATE_AC_CONNECTED, CHARGE_STATE_AC_CHARGING):
+        return "ac"
+    if state in (CHARGE_STATE_DC_CONNECTED, CHARGE_STATE_DC_CHARGING):
+        return "dc"
+    if state in (CHARGE_STATE_NOT_CHARGING, CHARGE_STATE_CHARGE_STOPPED):
+        if condition.battery.ac_gun_connected:
+            return "ac"
+        if condition.battery.dc_gun_connected:
+            return "dc"
+    return None
 
 def build_sensors(
     coordinator: MazdaDataUpdateCoordinator, vehicle: Any
@@ -292,6 +324,7 @@ class MazdaSensorDescription(SensorEntityDescription):
     """Description of an extended international sensor."""
 
     value_fn: Callable[[Any, Any], Any]
+    options: tuple[str, ...] | None = None
 
 SENSORS: tuple[MazdaSensorDescription, ...] = (
     MazdaSensorDescription(
@@ -394,6 +427,28 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfTime.MINUTES,
         icon="mdi:timer-sand",
+    ),
+    MazdaSensorDescription(
+        key="remaining_charge_time_formatted",
+        name="Remaining Charge Time (H:MM)",
+        value_fn=lambda cond, vehicle: format_hours_minutes(
+            cond.battery.remaining_charge_time_min
+        ),
+        device_class=None,
+        state_class=None,
+        native_unit_of_measurement=None,
+        icon="mdi:timer-sand",
+    ),
+    MazdaSensorDescription(
+        key="charge_mode",
+        name="Charge Mode",
+        value_fn=_charge_mode,
+        device_class=SensorDeviceClass.ENUM,
+        state_class=None,
+        native_unit_of_measurement=None,
+        icon="mdi:ev-station",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        options=("ac", "dc"),
     ),
     MazdaSensorDescription(
         key="charge_limit",
@@ -535,6 +590,8 @@ class MazdaSensor(MazdaBaseSensor):
             self._attr_icon = description.icon
         if description.entity_category is not None:
             self._attr_entity_category = description.entity_category
+        if description.options is not None:
+            self._attr_options = list(description.options)
 
     @property
     def native_value(self) -> Any:

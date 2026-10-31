@@ -112,7 +112,11 @@ def _coordinator(
     coordinator.data = data or {}
     coordinator._command_locks = {}
     coordinator._optimistic_holds = {}
+    coordinator._optimistic_pending = {}
     coordinator._background_tasks = set()
+    coordinator.charging = None
+    coordinator._charging_read_task = None
+    coordinator._charging_read_stop = None
     coordinator.entry = SimpleNamespace(
         data={
             CONF_ACCESS_TOKEN: "test_token_123",
@@ -848,7 +852,8 @@ async def test_optimistic_hold_expires():
     after = current.model_copy(deep=True)
     after.climate.power_on = True
     coordinator._register_optimistic_hold("car-1", before, after.model_dump())
-    coordinator._optimistic_holds["car-1"]["expires"] = 0
+    for entry in coordinator._optimistic_holds["car-1"].values():
+        entry.expires = 0
 
     fetched = VehicleCondition(car_id="car-1", vin="", last_updated_timestamp=3000)
     applied = coordinator._apply_optimistic_hold("car-1", fetched)

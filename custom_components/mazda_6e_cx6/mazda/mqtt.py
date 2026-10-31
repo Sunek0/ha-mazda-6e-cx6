@@ -13,6 +13,7 @@ import base64
 import gzip
 import hashlib
 import json
+import logging
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from typing import Any, Optional
 
 from cryptography.hazmat.primitives import padding as symmetric_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+logger = logging.getLogger(__name__)
 
 MQTT_SERVICE_CODES = (
     None,
@@ -221,20 +224,54 @@ def parse_connack(first: int, body: bytes) -> tuple[Optional[int], Optional[int]
 
 
 def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optional[int]]:
-    """Parse an MQTT 5.0 PUBLISH body into ``(topic, payload, packet_id)``."""
+    """Parse an MQTT 5.0 PUBLISH body into ``(topic, payload, packet_id)``.
+
+    Malformed packets (truncated fields, non-JSON payloads and JSON payloads
+    that are not objects) raise ``ValueError`` so MQTT readers can skip them
+    without leaking ``struct`` or JSON decoder errors to their callers.
+    """
     pos = 0
+    if len(body) < 2:
+        raise ValueError("Truncated MQTT PUBLISH topic length.")
     topic_len = struct.unpack("!H", body[pos : pos + 2])[0]
     pos += 2
+    if len(body) < pos + topic_len:
+        raise ValueError("Truncated MQTT PUBLISH topic.")
     topic = body[pos : pos + topic_len].decode(errors="replace")
     pos += topic_len
     packet_id: Optional[int] = None
     if (first >> 1) & 0x03:
+        if len(body) < pos + 2:
+            raise ValueError("Truncated MQTT PUBLISH packet identifier.")
         packet_id = struct.unpack("!H", body[pos : pos + 2])[0]
         pos += 2
     properties_length, pos = read_variable_byte_integer(body, pos)
+    if len(body) < pos + properties_length:
+        raise ValueError("Truncated MQTT PUBLISH properties.")
     pos += properties_length
     payload = json.loads(body[pos:].decode())
+    if not isinstance(payload, dict):
+        raise ValueError("MQTT PUBLISH payload is not a JSON object.")
     return topic, payload, packet_id
+
+
+def parse_suback(first: int, body: bytes) -> tuple[Optional[int], list[int]]:
+    """Parse an MQTT 5.0 SUBACK into ``(packet_id, reason_codes)``.
+
+    The SUBACK carries MQTT 5 properties between the packet identifier and the
+    reason codes; the properties block must be skipped explicitly.
+    """
+    if first >> 4 != 9 or len(body) < 3:
+        return None, []
+    packet_id = int.from_bytes(body[:2], "big")
+    try:
+        properties_length, offset = read_variable_byte_integer(body, 2)
+    except ValueError:
+        return None, []
+    offset += properties_length
+    if offset > len(body):
+        return None, []
+    return packet_id, list(body[offset:])
 
 
 def topic_device_id(topic: Optional[str]) -> Optional[str]:
@@ -456,11 +493,25 @@ def resolve_mqtt_topics(
             continue
         if kind == "command":
             continue
+        if kind == "event":
+            # The event stream is a subTopic (``events/up`` or
+            # ``<did>/<did>/server/event``); ``events/down`` is the client's
+            # publish topic and subscribing to it is rejected as not
+            # authorized. Only accept an event topic listed as a subscription;
+            # the template fallback covers the rest.
+            lowered = topic.lower()
+            is_subscription = direction == "sub" or (
+                direction is None
+                and (lowered.endswith("/up") or "/server/event" in lowered)
+            )
+            if is_subscription:
+                selected.setdefault(kind, topic)
+                subscriptions.append(topic)
+            continue
         selected.setdefault(kind, topic)
         if direction == "sub" or kind in {
             "login_subscribe",
             "properties_subscribe",
-            "event",
         }:
             subscriptions.append(topic)
 
@@ -719,6 +770,147 @@ def _first(params: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+# Mazda uses the same CMA charging-state enum as the Deepal international cars:
+# 0 not charging, 1 AC gun connected, 2 DC gun connected, 3 AC charging,
+# 4 DC charging and 5 charging stopped/finished with the cable still connected.
+# Any other value is unknown and MUST NOT be translated into a state.
+CHARGE_STATE_NOT_CHARGING = 0
+CHARGE_STATE_AC_CONNECTED = 1
+CHARGE_STATE_DC_CONNECTED = 2
+CHARGE_STATE_AC_CHARGING = 3
+CHARGE_STATE_DC_CHARGING = 4
+CHARGE_STATE_CHARGE_STOPPED = 5
+CHARGE_STATES = (
+    CHARGE_STATE_NOT_CHARGING,
+    CHARGE_STATE_AC_CONNECTED,
+    CHARGE_STATE_DC_CONNECTED,
+    CHARGE_STATE_AC_CHARGING,
+    CHARGE_STATE_DC_CHARGING,
+    CHARGE_STATE_CHARGE_STOPPED,
+)
+CHARGING_STATES = frozenset({CHARGE_STATE_AC_CHARGING, CHARGE_STATE_DC_CHARGING})
+AC_GUN_STATES = frozenset({CHARGE_STATE_AC_CONNECTED, CHARGE_STATE_AC_CHARGING})
+DC_GUN_STATES = frozenset({CHARGE_STATE_DC_CONNECTED, CHARGE_STATE_DC_CHARGING})
+
+# The live car published 2538 A (and -2538) while parked after a DC session;
+# a reading whose absolute value exceeds the real-car bound is a raw glitch.
+MAX_CHARGE_CURRENT_A = 600.0
+
+
+def charge_state(value: Any) -> Optional[int]:
+    """Return the CMA charging-state code, or None when the value is not one."""
+    parsed = _as_int(value)
+    return parsed if parsed in CHARGE_STATES else None
+
+
+def charge_is_active(value: Any) -> Optional[bool]:
+    """Return whether a charging state means the car is charging (None = unknown)."""
+    state = charge_state(value)
+    return None if state is None else state in CHARGING_STATES
+
+
+def clean_charge_current_magnitude(
+    value: Any, field: str = "chargeCurrent"
+) -> Optional[float]:
+    """Return the magnitude of a believable charging current, or None.
+
+    The car reports the current with the battery sign convention, so a negative
+    value can be a real charging current. A reading whose absolute value exceeds
+    ``MAX_CHARGE_CURRENT_A`` is a raw glitch and is dropped.
+    """
+    current = _as_float(value)
+    if current is None:
+        return None
+    magnitude = abs(current)
+    if magnitude > MAX_CHARGE_CURRENT_A:
+        logger.debug(
+            "Charge current %s=%r dropped: magnitude above %g A",
+            field,
+            value,
+            MAX_CHARGE_CURRENT_A,
+        )
+        return None
+    return magnitude
+
+
+def charge_currents(
+    ac_value: Any, dc_value: Any, state_value: Any
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return the (AC, DC, active) charging currents of one MQTT report."""
+    state = charge_state(state_value)
+    ac_reported = _as_float(ac_value) is not None
+    dc_reported = _as_float(dc_value) is not None
+    ac = clean_charge_current_magnitude(ac_value, "BattACChrgInCurr")
+    dc = clean_charge_current_magnitude(dc_value, "BattDCChrgInCurr")
+
+    if state == CHARGE_STATE_DC_CHARGING:
+        return (0.0 if ac_reported else None), dc, dc
+    if state == CHARGE_STATE_AC_CHARGING:
+        return ac, (0.0 if dc_reported else None), ac
+    if state is not None:
+        return (
+            0.0 if ac_reported else None,
+            0.0 if dc_reported else None,
+            0.0 if (ac_reported or dc_reported) else None,
+        )
+
+    active = ac if ac not in (None, 0) else dc
+    if active is None and ac is not None:
+        active = 0.0
+    return ac, dc, active
+
+
+def _gun_code_connected(value: Any) -> Optional[bool]:
+    """Return whether a raw Mazda gun code means connected (None = absent).
+
+    The current Mazda rule treats ``0`` and ``1`` as not connected and higher
+    codes as connected; it stays conservative until a live 6e/CX-6e capture
+    confirms the raw code semantics.
+    """
+    code = _as_int(value)
+    if code is None:
+        return None
+    return code not in (0, 1)
+
+
+def charge_gun_flags(
+    state_value: Any,
+    *,
+    ac_gun_value: Any = None,
+    dc_gun_value: Any = None,
+) -> tuple[Optional[bool], Optional[bool], Optional[bool]]:
+    """Return the (charger plugged, AC gun, DC gun) flags of one report.
+
+    States ``1``/``3`` identify the AC gun and ``2``/``4`` the DC gun. State
+    ``0`` means no gun is connected for every Mazda CMA vehicle; the raw AC
+    field can be stale, so it is ignored. State ``5`` means a cable stayed
+    connected: the raw DC field selects DC and the AC gun is assumed otherwise.
+    An absent or unrecognized state falls back to the raw fields with the
+    conservative Mazda ``0``/``1`` not-connected rule.
+    """
+    state = charge_state(state_value)
+    if state in AC_GUN_STATES | DC_GUN_STATES:
+        return True, state in AC_GUN_STATES, state in DC_GUN_STATES
+
+    if state == CHARGE_STATE_CHARGE_STOPPED:
+        if _gun_code_connected(dc_gun_value):
+            return True, False, True
+        return True, True, False
+
+    if state == CHARGE_STATE_NOT_CHARGING:
+        return False, False, False
+
+    ac_gun = _gun_code_connected(ac_gun_value)
+    dc_gun = _gun_code_connected(dc_gun_value)
+    if ac_gun or dc_gun:
+        plugged: Optional[bool] = True
+    elif ac_gun is False or dc_gun is False:
+        plugged = False
+    else:
+        plugged = None
+    return plugged, ac_gun, dc_gun
+
+
 def _seat_heat_level(value: Any) -> Optional[int]:
     """Convert the raw 0-6 seat heat gear to the app's 0-3 level scale."""
     parsed = _as_int(value)
@@ -745,8 +937,27 @@ def _to_millis(value: Any) -> int:
 
 
 def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
-    """Map MQTT parameter names into the shared international condition shape."""
+    """Map MQTT parameter names into the shared international condition shape.
+
+    Values keep the REST units (tenths for temperatures and humidity) so
+    ``parse_condition`` converts them exactly once.
+    """
     latest = _first(params, "lastUpdatedTime", "lastUpdatedAt", "latestDate")
+    charge_status = _as_int(params.get("ChrgSts"))
+    ac_current, dc_current, active_current = charge_currents(
+        _first(params, "BattACChrgInCurr", "battACChrgInCurr"),
+        _first(params, "BattDCChrgInCurr", "battDCChrgInCurr"),
+        charge_status,
+    )
+    charge_con_status, ac_gun, dc_gun = charge_gun_flags(
+        charge_status,
+        ac_gun_value=params.get("acChargeGunConnectionState"),
+        dc_gun_value=_first(
+            params,
+            "dcDhargeGunConnectionState",
+            "dcChargeGunConnectionState",
+        ),
+    )
     return {
         "lastUpdatedAt": _to_millis(latest),
         "vehicleStatus": {
@@ -768,6 +979,7 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
             "insideTemp": _as_float(params.get("vehicleTemperature")) * 10
             if _as_float(params.get("vehicleTemperature")) is not None
             else None,
+            # Raw tenths of a percent; ``parse_condition`` applies the scale.
             "insideHumidity": _as_float(params.get("innerHumidity")),
             "remoteTemp": _as_float(params.get("airConditioningSetTemperature")) * 10
             if _as_float(params.get("airConditioningSetTemperature")) is not None
@@ -778,32 +990,14 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
             "fanLevel": _as_int(params.get("airConditioningHairRatings")),
         },
         "charge": {
-            "chargeStatus": _as_int(params.get("ChrgSts")),
-            "chargeConStatus": _as_int(
-                _first(
-                    params,
-                    "acChargeGunConnectionState",
-                    "dcDhargeGunConnectionState",
-                    "dcChargeGunConnectionState",
-                )
-            ),
-            "acChargeCurrent": _as_float(
-                _first(params, "BattACChrgInCurr", "battACChrgInCurr")
-            ),
-            "dcChargeCurrent": _as_float(
-                _first(params, "BattDCChrgInCurr", "battDCChrgInCurr")
-            ),
-            "chargeCurrent": _as_float(
-                _first(params, "BattACChrgInCurr", "BattDCChrgInCurr")
-            ),
+            "chargeStatus": charge_status,
+            "chargeConStatus": charge_con_status,
+            "acChargeGunConnectStatus": ac_gun,
+            "dcChargeGunConnectStatus": dc_gun,
+            "acChargeCurrent": ac_current,
+            "dcChargeCurrent": dc_current,
+            "chargeCurrent": active_current,
             "remainChargeTime": _as_charge_time(params.get("chargDeltMins")),
-            "dcChargeGunConnectStatus": _as_int(
-                _first(
-                    params,
-                    "dcDhargeGunConnectionState",
-                    "dcChargeGunConnectionState",
-                )
-            ),
         },
         "fuel": {
             "leftPercent": _as_int(params.get("remainingFuel")),

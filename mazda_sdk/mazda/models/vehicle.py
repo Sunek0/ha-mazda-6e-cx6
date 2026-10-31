@@ -157,6 +157,10 @@ class BatteryCondition(BaseModel):
     charging_status: Optional[str] = Field(default=None, description="Charging / Discharging / Idle")
     charger_connected: bool = Field(default=False, description="Is charging cable plugged in")
     dc_gun_connected: bool = Field(default=False, description="Is the DC charging gun connected")
+    ac_gun_connected: Optional[bool] = Field(
+        default=None,
+        description="Is the AC charging gun connected; None when the vehicle did not report it",
+    )
     charge_current_a: Optional[float] = Field(default=None, description="Charging current in amperes")
     ac_charge_current_a: Optional[float] = Field(default=None, description="AC charging current in amperes")
     dc_charge_current_a: Optional[float] = Field(default=None, description="DC charging current in amperes")
@@ -203,8 +207,12 @@ class WindowsCondition(BaseModel):
 
 class SeatStatus(BaseModel):
     """Heating and ventilation level of one seat."""
-    heating_level: int = 0
-    ventilation_level: int = 0
+    heating_level: Optional[int] = Field(
+        default=None, description="0-3 level, None when the vehicle did not report it"
+    )
+    ventilation_level: Optional[int] = Field(
+        default=None, description="0-3 level, None when the vehicle did not report it"
+    )
 
 
 class SeatsCondition(BaseModel):
@@ -226,10 +234,16 @@ class ClimateCondition(BaseModel):
     humidity: Optional[float] = None
     inside_pm25: Optional[float] = None
     air_quality_level: Optional[int] = None
-    defrost_on: bool = False
+    defrost_on: Optional[bool] = Field(
+        default=None, description="Front defrost state; None when not reported"
+    )
     fan_level: Optional[int] = None
-    steering_wheel_heater_on: bool = False
-    steering_wheel_heater_level: int = 0
+    steering_wheel_heater_on: Optional[bool] = Field(
+        default=None, description="Steering wheel heater state; None when not reported"
+    )
+    steering_wheel_heater_level: Optional[int] = Field(
+        default=None, description="Steering wheel heater level; None when not reported"
+    )
     driver_seat_ventilation_level: int = 0
     driver_seat_heating_level: int = 0
 

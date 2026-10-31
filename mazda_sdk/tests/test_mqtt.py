@@ -373,7 +373,7 @@ def test_normalize_mqtt_params_maps_telemetry():
         "airConditioningSetTemperature": 22.5,
         "airStatus": 1,
         "vehicleTemperature": 21.5,
-        "innerHumidity": 44,
+        "innerHumidity": 444,
         "frontDefrostStatus": 1,
         "airPurifierStatus": 3,
         "airConditioningHairRatings": 4,
@@ -447,19 +447,29 @@ def test_normalize_mqtt_params_maps_telemetry():
     assert condition["vehicleStatus"]["epbSts"] == 0
     assert condition["vehicleStatus"]["connectStatus"] == 1
     assert condition["hvac"]["insideTemp"] == 215
-    assert condition["hvac"]["insideHumidity"] == 44
+    assert condition["hvac"]["insideHumidity"] == 444
     assert condition["hvac"]["defrostStatus"] == 1
     assert condition["hvac"]["insideAirQualityLevel"] == 3
     assert condition["hvac"]["fanLevel"] == 4
-    assert condition["charge"]["acChargeCurrent"] == 16.2
-    assert condition["charge"]["chargeCurrent"] == 16.2
+    assert condition["charge"]["acChargeCurrent"] == 0.0
+    assert condition["charge"]["chargeCurrent"] == 0.0
     assert condition["charge"]["remainChargeTime"] == 95
-    assert condition["charge"]["dcChargeGunConnectStatus"] == 0
+    assert condition["charge"]["dcChargeGunConnectStatus"] is True
     assert condition["door"]["hood"] == 0
     assert condition["lamp"]["highBeam"] == 1
     assert condition["lamp"]["positionLamp"] == 1
     assert condition["lamp"]["rightTurn"] == 1
     assert condition["lamp"]["lowBeam"] == 0
+
+
+def test_normalize_mqtt_params_keeps_the_raw_inner_humidity():
+    raw = normalize_mqtt_params({"innerHumidity": 453})
+    out_of_range = normalize_mqtt_params({"innerHumidity": 1200})
+    absent = normalize_mqtt_params({})
+
+    assert raw["hvac"]["insideHumidity"] == 453
+    assert out_of_range["hvac"]["insideHumidity"] == 1200
+    assert absent["hvac"]["insideHumidity"] is None
 
 
 def test_normalize_mqtt_params_maps_remain_charge_time_sentinel():
@@ -496,8 +506,8 @@ def test_normalize_mqtt_params_accepts_legacy_spellings():
         }
     )
     assert condition["lastUpdatedAt"] == 1789725600000
-    assert condition["charge"]["dcChargeGunConnectStatus"] == 1
-    assert condition["charge"]["chargeConStatus"] == 1
+    assert condition["charge"]["dcChargeGunConnectStatus"] is False
+    assert condition["charge"]["chargeConStatus"] is False
     assert condition["door"]["hood"] == 1
 
 
@@ -541,3 +551,52 @@ def test_unmapped_mqtt_keys_returns_only_unknown_fields():
 
 def test_unmapped_mqtt_keys_empty_for_mapped_payload():
     assert unmapped_mqtt_keys({key: 0 for key in MAPPED_MQTT_KEYS}) == set()
+
+
+def test_normalize_mqtt_params_ignores_a_stale_ac_gun_in_state_zero():
+    condition = normalize_mqtt_params(
+        {
+            "ChrgSts": 0,
+            "acChargeGunConnectionState": 1,
+            "dcChargeGunConnectionState": 0,
+        }
+    )
+
+    assert condition["charge"]["chargeConStatus"] is False
+    assert condition["charge"]["acChargeGunConnectStatus"] is False
+    assert condition["charge"]["dcChargeGunConnectStatus"] is False
+
+
+def test_normalize_mqtt_params_keeps_state_five_connected_but_not_charging():
+    condition = normalize_mqtt_params(
+        {
+            "ChrgSts": 5,
+            "acChargeGunConnectionState": 1,
+            "dcChargeGunConnectionState": 0,
+        }
+    )
+
+    assert condition["charge"]["chargeConStatus"] is True
+    assert condition["charge"]["acChargeGunConnectStatus"] is True
+    assert condition["charge"]["dcChargeGunConnectStatus"] is False
+
+
+def test_normalize_mqtt_params_selects_the_dc_current_and_magnitude():
+    condition = normalize_mqtt_params(
+        {
+            "ChrgSts": 4,
+            "BattACChrgInCurr": 0,
+            "BattDCChrgInCurr": -60.5,
+        }
+    )
+
+    assert condition["charge"]["acChargeCurrent"] == 0.0
+    assert condition["charge"]["dcChargeCurrent"] == 60.5
+    assert condition["charge"]["chargeCurrent"] == 60.5
+
+
+def test_normalize_mqtt_params_drops_the_sentinel_current():
+    condition = normalize_mqtt_params({"ChrgSts": 0, "BattDCChrgInCurr": 2538})
+
+    assert condition["charge"]["dcChargeCurrent"] == 0.0
+    assert condition["charge"]["chargeCurrent"] == 0.0
