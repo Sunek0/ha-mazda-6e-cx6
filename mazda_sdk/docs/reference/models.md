@@ -33,6 +33,7 @@ Result of a successful login or refresh.
 | `ca_user_id` | `str?` | `None` | CA user id |
 | `cac_user_id` | `str?` | `None` | CAC user id |
 | `user_id` | `str?` | `None` | Account user id |
+| `email_verify` | `bool` | `False` | True while the gateway requires the new-device email verification code |
 
 ### `UserProfile`
 
@@ -84,6 +85,22 @@ listed in [Vehicle capabilities](api.md#8-vehicle-capabilities), and `trim_hint`
 front seat reports ventilation else `pro` (`from_codes` never produces `unknown`). A `…BT` code
 only reports that the car carries the capability, not that the cloud can control it.
 
+### `BatteryPreheatPlan`
+
+The car's own battery preheating plan (`planType` 0), returned by
+`get_battery_preheat_plan`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `plan_id` | `str?` | `None` | Gateway plan id |
+| `plan_type` | `int` | `0` | Plan type; 0 is the battery preheat plan |
+| `end_data` | `str?` | `None` | End time as `YYYYmmddHHMMSS` |
+| `is_valid` | `bool` | `False` | Enabled state reported by the car |
+| `raw` | `dict` | `{}` | Original plan payload |
+
+`BatteryPreheatPlan.from_payload(payload)` parses the raw entry used by the coordinator and the
+switch/time entities.
+
 ## 3. Telemetry
 
 ### `VehicleCondition`
@@ -102,6 +119,9 @@ Full telemetry snapshot shared by the REST and MQTT paths.
 | `epb_status` | `int?` | `None` | Raw electronic parking brake status |
 | `power_status` | `int?` | `None` | Raw power status |
 | `vehicle_status` | `int?` | `None` | Raw vehicle status |
+| `vehicle_state_label` | `str?` | `None` | `driving` / `parked` |
+| `power_state_label` | `str?` | `None` | `off` / `accessory` / `on` |
+| `charge_state_label` | `str?` | `None` | `not_charging`, `ac_connected`, `dc_connected`, `ac_charging`, `dc_charging` or `charge_stopped` |
 | `engine_on` | `bool` | `False` | Drivetrain running |
 | `connected` | `bool?` | `None` | Cloud connection; `None` when not reported |
 | `battery` | `BatteryCondition` | empty | Battery and charging |
@@ -125,16 +145,17 @@ them (the VIN falls back to the `vin` argument and then to `""`).
 | --- | --- | --- | --- |
 | `soc_percentage` | `int?` (0-100) | `None` | State of charge (%) |
 | `remaining_range_km` | `int?` | `None` | Estimated range (km) |
-| `charging_status` | `str?` | `None` | Raw charging state (`0`-`5`) |
-| `charger_connected` | `bool` | `False` | Charging cable plugged in |
+| `charging_status` | `str?` | `None` | Raw charging state (MQTT `0`-`5`, REST `0/4/6/7`) |
+| `charger_connected` | `bool?` | `None` | Charging cable plugged in; `None` when not reported |
 | `ac_gun_connected` | `bool?` | `None` | AC charging gun connected; `None` when not reported |
-| `dc_gun_connected` | `bool` | `False` | DC charging gun connected |
+| `dc_gun_connected` | `bool?` | `None` | DC charging gun connected; `None` when not reported |
 | `charge_current_a` | `float?` | `None` | Charging current (A) |
 | `ac_charge_current_a` | `float?` | `None` | AC charging current (A) |
 | `dc_charge_current_a` | `float?` | `None` | DC charging current (A) |
 | `remaining_charge_time_min` | `int?` | `None` | Remaining charge time (min); the `8191` sentinel becomes `None` |
 | `charge_limit_percent` | `int?` (0-100) | `None` | Maximum charge percentage |
 | `charge_schedule_enabled` | `bool` | `False` | Charging schedule enabled (`isValid` when present, else both switches `1`) |
+| `charge_schedule_end_switch` | `int?` | `None` | Raw plan `endSwitch`, kept for time edits |
 | `charge_schedule_start` / `charge_schedule_end` | `str?` | `None` | Schedule window |
 | `charge_plan_id` | `str?` | `None` | Raw plan id |
 | `charge_plan_type` | `int?` | `None` | Raw plan type |
@@ -143,7 +164,9 @@ them (the VIN falls back to the `vin` argument and then to `""`).
 
 A `0`/`1` charging-gun state means "not connected"; higher values mean connected. MQTT snapshots
 never carry the charge-plan block, so the `charge_plan_*` fields and the schedule times stay
-`None`/unset there.
+`None`/unset there. `charge_state_label` uses the CMA `0`-`5` labels for MQTT and the REST
+reference's `0/4/6/7` labels (`not_charging`/`completed`/`charging`/`paused`) for REST, falling
+back to the CMA labels for the other REST values.
 
 ### `FuelCondition`
 
@@ -161,15 +184,15 @@ A BEV reports no fuel block and every field stays `None`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `locked` | `bool` | `True` | Doors locked (driver lock preferred, else passenger, else `True`) |
+| `locked` | `bool?` | `None` | Doors locked (driver lock preferred, else passenger, else unknown) |
 | `driver_locked` / `passenger_locked` | `bool?` | `None` | Individual lock states when reported |
-| `driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` | `bool` | `False` | Open doors |
-| `trunk_open` / `hood_open` | `bool` | `False` | Boot / hood |
+| `driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` | `bool?` | `None` | Open doors; `None` when not reported |
+| `trunk_open` / `hood_open` | `bool?` | `None` | Boot / hood; `None` when not reported |
 
 ### `WindowsCondition`
 
-`front_left_open`, `front_right_open`, `rear_left_open`, `rear_right_open` (all `bool`, default
-`False`).
+`front_left_open`, `front_right_open`, `rear_left_open`, `rear_right_open` (all `bool?`, default
+`None`; `None` means the window state was not reported).
 
 ### `SeatStatus` and `SeatsCondition`
 
@@ -198,14 +221,14 @@ does not publish a made-up level. `SeatsCondition` has the four positions `front
 ### `TireStatus` and `TiresCondition`
 
 `TireStatus` holds `pressure_bar` (`float?`, converted from the raw kPa), `temperature_c`
-(`float?`) and `alarm` (`bool`, default `False`; true when the payload's `alarm` is truthy or its
-`status` is present and not `0`). `TiresCondition` has the four positions `front_left`,
-`front_right`, `rear_left`, `rear_right`.
+(`float?`) and `alarm` (`bool?`, default `None`; true when either the payload's `alarm` or its
+`status` is truthy, false when either is explicitly off, unknown when neither is reported).
+`TiresCondition` has the four positions `front_left`, `front_right`, `rear_left`, `rear_right`.
 
 ### `LampsCondition`
 
 `high_beam`, `low_beam`, `position_lamp`, `front_fog`, `rear_fog`, `left_turn`, `right_turn` (all
-`bool`, default `False`).
+`bool?`, default `None`; `None` means the lamp state was not reported).
 
 ## 4. Commands
 
@@ -225,6 +248,15 @@ String enum: `pending`, `success`, `already_done`, `failed`.
 `CommandResult.from_payload(payload)` classifies absent `resultCode`/`-100` as `pending`,
 `0`/`1201` as `success`, `1015` as `already_done` and `-1`/`-2`/unknown/non-numeric as `failed`;
 `code` is `None` when `resultCode` is absent or not an integer.
+
+### `RawCommandResult`
+
+Diagnostics result of `send_raw_command`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command_id` | `str` | required | Command id returned by the gateway |
+| `result` | `CommandResult?` | `None` | Polled result; `None` when the caller skips waiting |
 
 ## 5. Module constants
 

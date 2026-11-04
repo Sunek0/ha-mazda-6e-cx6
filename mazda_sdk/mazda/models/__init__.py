@@ -1,7 +1,7 @@
 """Mazda SDK Data Models."""
 
 from mazda.models.auth import AuthToken, UserProfile
-from mazda.models.command import CommandResult, CommandResultStatus
+from mazda.models.command import CommandResult, CommandResultStatus, RawCommandResult
 from mazda.models.vehicle import (
     MQTT_TRIM_MAX,
     MQTT_TRIM_PRO,
@@ -13,6 +13,7 @@ from mazda.models.vehicle import (
     VehicleCondition,
     SeatCapabilities,
     BatteryCondition,
+    BatteryPreheatPlan,
     FuelCondition,
     DoorsCondition,
     WindowsCondition,
@@ -29,6 +30,7 @@ __all__ = [
     "UserProfile",
     "CommandResult",
     "CommandResultStatus",
+    "RawCommandResult",
     "MQTT_TRIM_MAX",
     "MQTT_TRIM_PRO",
     "MQTT_TRIM_UNKNOWN",
@@ -39,6 +41,7 @@ __all__ = [
     "Vehicle",
     "VehicleCondition",
     "BatteryCondition",
+    "BatteryPreheatPlan",
     "FuelCondition",
     "DoorsCondition",
     "WindowsCondition",

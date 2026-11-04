@@ -16,8 +16,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER, DEFAULT_MODEL
 from .coordinator import MazdaDataUpdateCoordinator
+from .entity import vehicle_device_info
 from .mazda import MazdaClient
-from .mazda.mqtt import charge_is_active
+from .charging import charging_flag
 from .runtime_data import MazdaConfigEntry
 from .vehicle_model import seat_supported
 
@@ -42,6 +43,7 @@ def build_binary_sensors(
     ]
 
     capabilities = coordinator.vehicle_capabilities(vehicle.car_id)
+    condition = coordinator.data.get(vehicle.car_id)
 
     if isinstance(coordinator.client, MazdaClient):
         for key in ("front_left", "front_right", "rear_left", "rear_right"):
@@ -64,6 +66,7 @@ def build_binary_sensors(
                 description.key in REAR_SEAT_HEATING_KEYS
                 and seat_supported(
                     capabilities,
+                    condition,
                     REAR_SEAT_HEATING_KEYS[description.key],
                     "heating",
                 )
@@ -101,12 +104,7 @@ class MazdaBaseBinarySensor(CoordinatorEntity[MazdaDataUpdateCoordinator], Binar
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.vehicle.car_id)},
-            name=self.vehicle.series_name or DEFAULT_MODEL,
-            manufacturer=MANUFACTURER,
-            model=self.vehicle.series_name or DEFAULT_MODEL,
-        )
+        return vehicle_device_info(self.vehicle)
 
 class MazdaChargerPluggedBinarySensor(MazdaBaseBinarySensor):
     """Charging cable plugged in binary sensor."""
@@ -116,7 +114,7 @@ class MazdaChargerPluggedBinarySensor(MazdaBaseBinarySensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_charger_plugged"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_charger_plugged"
         self._attr_translation_key = "charger_plugged"
 
     @property
@@ -133,14 +131,16 @@ class MazdaDoorsLockedBinarySensor(MazdaBaseBinarySensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_doors_locked"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_doors_locked"
         self._attr_translation_key = "doors_lock_state"
 
     @property
     def is_on(self) -> bool | None:
         """Return True if unlocked (BinarySensorDeviceClass.LOCK is_on means UNLOCKED)."""
         cond = self.coordinator.data.get(self._car_id)
-        return not cond.doors.locked if cond else None
+        if not cond or cond.doors.locked is None:
+            return None
+        return not cond.doors.locked
 
 class MazdaTireAlarmBinarySensor(MazdaBaseBinarySensor):
     """Tire pressure alarm binary sensor for international vehicles."""
@@ -151,7 +151,7 @@ class MazdaTireAlarmBinarySensor(MazdaBaseBinarySensor):
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any, key: str) -> None:
         super().__init__(coordinator, vehicle)
         self._key = key
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_tire_{key}_alarm"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_tire_{key}_alarm"
         self._attr_translation_key = f"tire_alarm_{key}"
 
     @property
@@ -171,7 +171,7 @@ class MazdaWindowBinarySensor(MazdaBaseBinarySensor):
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any, key: str) -> None:
         super().__init__(coordinator, vehicle)
         self._key = key
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_window_{key}"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_window_{key}"
         self._attr_translation_key = f"window_open_{key.removesuffix('_open')}"
 
     @property
@@ -190,7 +190,7 @@ class MazdaSteeringWheelHeaterBinarySensor(MazdaBaseBinarySensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_steering_wheel_heater"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_steering_wheel_heater"
         self._attr_translation_key = "steering_wheel_heater"
 
     @property
@@ -206,10 +206,7 @@ class MazdaBinarySensorDescription(BinarySensorEntityDescription):
     value_fn: Callable[[Any, Any], bool | None]
 
 def _charging(condition: Any, vehicle: Any) -> bool | None:
-    status = condition.battery.charging_status
-    if status is None:
-        return None
-    return charge_is_active(status)
+    return charging_flag(condition)
 
 
 def _seat_level_on(position: str, field: str) -> Callable[[Any, Any], bool | None]:
@@ -225,6 +222,15 @@ def _seat_level_on(position: str, field: str) -> Callable[[Any, Any], bool | Non
 
 def _not_locked(value: bool | None) -> bool | None:
     return None if value is None else not value
+
+
+def _any_known(values: tuple[bool | None, ...]) -> bool | None:
+    """Return True if any value is on, False if all are off, unknown otherwise."""
+    if any(value is True for value in values):
+        return True
+    if all(value is False for value in values):
+        return False
+    return None
 
 BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
     MazdaBinarySensorDescription(
@@ -254,6 +260,7 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.lamps.high_beam,
         device_class=BinarySensorDeviceClass.LIGHT,
         icon="mdi:car-high-beam",
+        entity_registry_enabled_default=False,
     ),
     MazdaBinarySensorDescription(
         key="low_beam",
@@ -261,6 +268,7 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.lamps.low_beam,
         device_class=BinarySensorDeviceClass.LIGHT,
         icon="mdi:car-low-beam",
+        entity_registry_enabled_default=False,
     ),
     MazdaBinarySensorDescription(
         key="position_lamp",
@@ -268,6 +276,7 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.lamps.position_lamp,
         device_class=BinarySensorDeviceClass.LIGHT,
         icon="mdi:car-parking-lights",
+        entity_registry_enabled_default=False,
     ),
     MazdaBinarySensorDescription(
         key="left_turn_signal",
@@ -275,6 +284,7 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.lamps.left_turn,
         device_class=BinarySensorDeviceClass.LIGHT,
         icon="mdi:arrow-left",
+        entity_registry_enabled_default=False,
     ),
     MazdaBinarySensorDescription(
         key="right_turn_signal",
@@ -282,11 +292,12 @@ BINARY_SENSORS: tuple[MazdaBinarySensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.lamps.right_turn,
         device_class=BinarySensorDeviceClass.LIGHT,
         icon="mdi:arrow-right",
+        entity_registry_enabled_default=False,
     ),
     MazdaBinarySensorDescription(
         key="any_door_open",
         name="Any Door Open",
-        value_fn=lambda cond, vehicle: any(
+        value_fn=lambda cond, vehicle: _any_known(
             (
                 cond.doors.driver_door_open,
                 cond.doors.passenger_door_open,
@@ -439,7 +450,7 @@ class MazdaBinarySensor(MazdaBaseBinarySensor):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_{description.key}"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_{description.key}"
         self._attr_translation_key = description.key
         if description.device_class is not None:
             self._attr_device_class = description.device_class

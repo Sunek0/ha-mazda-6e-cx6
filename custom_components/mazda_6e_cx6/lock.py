@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from homeassistant.components.lock import LockEntity
+from homeassistant.components.lock import ATTR_CODE, LockEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -29,7 +29,6 @@ async def async_setup_entry(
         entry,
         async_add_entities,
         lambda coordinator, vehicle: [MazdaDoorsLock(coordinator, vehicle)],
-        requires_control_pin=True,
     )
 
 class MazdaDoorsLock(MazdaEntity, LockEntity):
@@ -42,8 +41,13 @@ class MazdaDoorsLock(MazdaEntity, LockEntity):
     ) -> None:
         """Initialize the lock entity."""
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_doors_lock"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_doors_lock"
         self._attr_translation_key = "doors"
+
+    @property
+    def code_format(self) -> str | None:
+        """Ask for a code only when no PIN is stored."""
+        return None if self.client.control_pin else r"^\d{6}$"
 
     @property
     def is_locked(self) -> bool | None:
@@ -54,7 +58,9 @@ class MazdaDoorsLock(MazdaEntity, LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the doors."""
         await self.async_send_command(
-            lambda: self.client.control_doors(self._car_id, False),
+            lambda: self.client.control_doors(
+                self._car_id, False, pin=kwargs.get(ATTR_CODE)
+            ),
             is_done=lambda: self.is_locked is True,
             optimistic_update=lambda cond: _set_locked(cond, True),
         )
@@ -62,7 +68,9 @@ class MazdaDoorsLock(MazdaEntity, LockEntity):
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock the doors."""
         await self.async_send_command(
-            lambda: self.client.control_doors(self._car_id, True),
+            lambda: self.client.control_doors(
+                self._car_id, True, pin=kwargs.get(ATTR_CODE)
+            ),
             is_done=lambda: self.is_locked is False,
             optimistic_update=lambda cond: _set_locked(cond, False),
         )

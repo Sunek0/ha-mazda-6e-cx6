@@ -18,7 +18,7 @@ Four ingredients, in this order:
 | Login private key (`client.private_key_pem`) | The login keypair (see the [authentication guide](authentication.md#5-the-signing-keypair)) | `MazdaCommandNotReady` |
 | Remote-control PIN (`client.control_pin`) | Created with the account in the official app | `MazdaCommandNotReady` on PIN-gated commands |
 | Control token (`rc_token`) | Exchanged automatically from the PIN when a PIN-gated command runs | `MazdaCommandNotReady` when there is neither a token nor a PIN |
-| Serial number | Fetched and decrypted by the SDK per command family (`1` or `2`) | `MazdaCommandAuthError` when it cannot be fetched or decrypted |
+| Serial number | Fetched and decrypted by the SDK per command family (`1`, `2` or `5` for heating plans) | `MazdaCommandAuthError` when it cannot be fetched or decrypted |
 
 Every command returns a **`commandId` string**; the vehicle executes asynchronously and the result
 is polled (see [step 4](#4-poll-the-result)).
@@ -42,7 +42,15 @@ status = await client.get_security_code_status()   # retryQuantity and PIN state
 await client.check_control_code("000000")           # stores and returns the rc_token
 ```
 
+Or supply the PIN for a single door command, which forces a fresh exchange and never reuses a token
+obtained with another PIN:
+
+```python
+await client.control_doors(vehicle_id, True, pin="654321")
+```
+
 - No remaining attempts (`retryQuantity <= 0`) ⇒ `MazdaRateLimitError`, and no exchange is attempted.
+- Wrong PIN ⇒ `MazdaPinError` with `attempts_left` when the status reported it.
 - Expired (`HW_1_1_01_073`) or not-set (`HW_1_1_01_074`) PIN ⇒ `MazdaCommandAuthError`; create or
   reset the PIN in the Mazda app with the same account.
 - A response without an `rcToken` ⇒ `MazdaCommandAuthError`.
@@ -62,11 +70,11 @@ send `rcToken`, "Optional" the families whose `require_rc_token` defaults to `Fa
 
 | Family | Method and defaults | PIN |
 | --- | --- | --- |
-| Climate | `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=30, wind_mode=1)` | No |
+| Climate | `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=15, wind_mode=None)` | No |
 | Climate | `control_defrost(vehicle_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
 | Refresh | `control_condition_inquiry(vehicle_id)` | No |
 | Locks | `control_doors(vehicle_id, open_value)` | **Yes** |
-| Locks | `control_windows(vehicle_id, open_value, open_type=10)` | **Yes** |
+| Locks | `control_windows(vehicle_id, open_value, open_type=None)` | **Yes** |
 | Locks | `control_trunk(vehicle_id, open_value)` | **Yes** |
 | Lights and horn | `control_flashing_honking(vehicle_id, action_type)` | No |
 | Seats and wheel | `control_seats_heat(vehicle_id, master_switch=None, master_level=None, copilot_switch=None, copilot_level=None, serial_type="1", require_rc_token=False)` | Optional |
@@ -82,21 +90,27 @@ send `rcToken`, "Optional" the families whose `require_rc_token` defaults to `Fa
 | Departure plans | `control_departure_plan_delete(vehicle_id, plan_id, serial_type="1", require_rc_token=False)` | Optional |
 | Departure plans | `control_departure_plan_validity(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
 | Departure plans | `control_departure_plan_enabled(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_remove(vehicle_id, plan_id, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="2", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_remove(vehicle_id, plan_id, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="5", require_rc_token=False)` | Optional |
 | Vehicle | `control_fota_plan(vehicle_id, appointment, timestamp, serial_type="1", require_rc_token=False)` | Optional |
 
 Details that matter:
 
 - `control_air_conditioner` takes the target temperature in degrees Celsius and converts it to the
-  app's tenths-of-degree wire value; `run_time` is in minutes.
+  app's tenths-of-degree wire value; `run_time` is in minutes. The live-tested default is 15
+  minutes without `windMode`; pass `run_time=30, wind_mode=1` for the APK shape.
+- `control_windows` omits `openType` by default because the third-party live report says a European
+  6e rejects opening with `openType: 10`; pass `open_type=10` only for an A/B test.
 - Flash and horn codes are the `FLASH_HONK_*` constants exported by the package:
   `FLASH_HONK_OFF = 0`, `FLASH_HONK_FLASH = 1`, `FLASH_HONK_BEE = 2`,
   `FLASH_HONK_FLASH_BEE = 3`.
 - Seat commands serialize only the positions you pass; turning a seat off sends `switch: 0`
   without a level because a zero level is rejected by the gateway (`COMMON_1_1_01_005`).
+- The battery heating-plan family uses serial type `5` by default; the third-party report covers
+  `update-plan` and `plan-availability`, and extending it to the whole family is our parity
+  decision (see `docs/mazda-api.md` §9). The charge-plan family keeps `2`.
 - `planId` is a string for the charge and heating-plan families and an integer for the departure
   family, matching the app payloads.
 - The optional families accept `serial_type` and `require_rc_token` overrides; the defaults come
@@ -104,6 +118,11 @@ Details that matter:
 - The body never carries `rcToken` for the non-PIN families even when a cached token exists,
   because the gateway rejects it there (`COMMON_1_1_01_008` on the shared Changan backend, pending
   Mazda confirmation).
+- `send_raw_command(vehicle_id, control, params, *, needs_pin=True, wait=True, timeout=30.0, interval=1.0)` is the diagnostics
+  escape hatch: it validates that `control` stays inside the `control/*` family, sends it through
+  the same signing flow and returns a `RawCommandResult` (`command_id` plus the polled
+  `CommandResult`). It raises `MazdaAPIError` when the command does not confirm before `timeout`.
+  It is meant for live verification, not for routine automations.
 
 ## 4. Poll the result
 

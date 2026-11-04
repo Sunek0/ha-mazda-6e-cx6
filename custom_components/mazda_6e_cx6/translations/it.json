@@ -17,12 +17,14 @@
         "data": {
           "country": "Sales country",
           "email": "Email",
-          "password": "Password"
+          "password": "Password",
+          "environment": "Ambiente regionale"
         },
         "data_description": {
-          "country": "Sales country of the account, for example Spain. It is sent as selectcountry and salesCountry.",
+          "country": "Paese di vendita dell'account, ad esempio Spagna. Il profilo APK lo invia come selectcountry; il fallback v1 della password invia anche salesCountry.",
           "email": "Email used in the Mazda app. It is encrypted before it is sent.",
-          "password": "Password used in the Mazda app. It is encrypted before it is sent and is never stored."
+          "password": "Password used in the Mazda app. It is encrypted before it is sent and is never stored.",
+          "environment": "Regione gateway dell'account. Europa produzione per impostazione predefinita; Asia/Pacifico usa l'host REST di riferimento e un host CA non verificato."
         }
       },
       "intl_email": {
@@ -30,11 +32,13 @@
         "description": "Select the sales country registered in the Mazda app and the account email. Home Assistant will request a verification code.",
         "data": {
           "country": "Sales country",
-          "email": "Email"
+          "email": "Email",
+          "environment": "Ambiente regionale"
         },
         "data_description": {
-          "country": "Sales country of the account, for example Spain. It is sent as selectcountry and salesCountry.",
-          "email": "Email used in the Mazda app. It is encrypted before it is sent."
+          "country": "Paese di vendita dell'account, ad esempio Spagna. Il profilo APK lo invia come selectcountry; il fallback v1 della password invia anche salesCountry.",
+          "email": "Email used in the Mazda app. It is encrypted before it is sent.",
+          "environment": "Regione gateway dell'account. Europa produzione per impostazione predefinita; Asia/Pacifico usa l'host REST di riferimento e un host CA non verificato."
         }
       },
       "intl_email_code": {
@@ -45,6 +49,16 @@
         },
         "data_description": {
           "auth_code": "Numeric code from the email. It expires quickly; request a new one if it is rejected."
+        }
+      },
+      "intl_device_code": {
+        "title": "Verifica nuovo dispositivo",
+        "description": "Mazda ha inviato un codice a {email} perché questo dispositivo non è ancora attendibile. Inseriscilo per completare l'accesso.",
+        "data": {
+          "code": "Codice di verifica"
+        },
+        "data_description": {
+          "code": "Codice numerico ricevuto via email. Scade rapidamente; accedi di nuovo se viene rifiutato."
         }
       }
     },
@@ -59,7 +73,8 @@
     },
     "abort": {
       "already_configured": "This account is already configured.",
-      "reauth_successful": "Reauthentication was successful."
+      "reauth_successful": "Reauthentication was successful.",
+      "login_expired": "L'accesso è scaduto. Ricomincia."
     }
   },
   "options": {
@@ -67,23 +82,38 @@
       "init": {
         "title": "Mazda 6e & CX-6e options",
         "data": {
-          "scan_interval": "Scan interval (seconds)",
+          "scan_interval": "Intervallo di polling (minuti)",
           "control_pin": "Remote control PIN",
           "enable_api_logging": "Log redacted API traffic",
           "enable_mqtt_controls": "Enable experimental remote controls for MQTT vehicles",
           "os_version": "Declared Android version (diagnostic)",
-          "environment": "Regional environment (diagnostic)"
+          "environment": "Regional environment (diagnostic)",
+          "store_pin": "Salva PIN di controllo",
+          "client_profile": "Profilo di identificazione del client"
         },
         "description": "Tune polling and diagnostics. The control PIN enables signed remote commands; the diagnostic options change how the API sees the client and should only be touched while troubleshooting.",
         "data_description": {
-          "scan_interval": "How often Home Assistant polls the vehicle when no MQTT telemetry is available, in seconds (30-3600).",
-          "control_pin": "Remote-control PIN from the Mazda app. Required to lock/unlock, move the windows or open the trunk; it is exchanged for a token that expires periodically and is asked for again when that happens.",
+          "scan_interval": "Ogni quanto Home Assistant interroga il veicolo senza telemetria MQTT, in minuti (1-60).",
+          "control_pin": "PIN di controllo dell'app Mazda. Richiesto per finestrini e bagagliaio; la chiusura lo chiede quando non è salvato.",
           "enable_api_logging": "Write every API request and response to the Home Assistant log, with tokens, keys, VIN, email, PIN and serial number redacted. Enable only while troubleshooting.",
           "enable_mqtt_controls": "Allow remote commands for MQTT-backed vehicles. Experimental: MQTT command sending is not verified yet.",
-          "os_version": "Android version declared in the x-os-version header. The default (9) matches the verified Changan capture; change it only to diagnose requests rejected by the gateway.",
-          "environment": "Regional gateway set used for the Mazda API. EU production by default; preproduction targets the UAT gateways."
+          "os_version": "Versione Android dichiarata nell'header x-os-version dal profilo APK. Modificare solo per diagnosticare richieste rifiutate.",
+          "environment": "Gateway regionali dell'API Mazda. Europa produzione per impostazione predefinita; anche preproduzione e Asia/Pacifico.",
+          "store_pin": "Salva il PIN per far funzionare chiusura, finestrini e bagagliaio senza chiederlo ogni volta. Disattiva per rimuoverlo.",
+          "client_profile": "Il riferimento live usa le intestazioni iOS testate dalla community; APK usa il profilo Android scaricato."
         }
       }
+    },
+    "error": {
+      "invalid_pin_format": "Il PIN deve avere sei cifre.",
+      "invalid_pin_attempts": "PIN rifiutato. Restano {attempts} tentativi.",
+      "invalid_pin": "PIN rifiutato.",
+      "pin_required": "Inserisci un PIN o disattiva il salvataggio.",
+      "pin_locked": "Il PIN è bloccato dopo troppi tentativi. Reimpostalo nell'app Mazda.",
+      "cannot_connect": "Impossibile raggiungere l'API Mazda.",
+      "unknown": "Impossibile verificare il PIN.",
+      "not_loaded": "L'integrazione non è caricata; ricaricala e riprova.",
+      "rate_limited": "L'API Mazda sta limitando le richieste; attendi e riprova."
     }
   },
   "entity": {
@@ -218,6 +248,15 @@
       },
       "last_updated": {
         "name": "Ultimo aggiornamento"
+      },
+      "precondition_next_departure": {
+        "name": "Partenza successiva"
+      },
+      "precondition_next_start": {
+        "name": "Prossimo avvio del precondizionamento"
+      },
+      "precondition_departure_temperature": {
+        "name": "Previsione alla partenza"
       }
     },
     "binary_sensor": {
@@ -345,6 +384,18 @@
       },
       "honk_horn": {
         "name": "Suona clacson"
+      },
+      "precondition_start": {
+        "name": "Avvia precondizionamento"
+      },
+      "precondition_stop": {
+        "name": "Ferma precondizionamento"
+      },
+      "precondition_skip": {
+        "name": "Salta la prossima partenza"
+      },
+      "precondition_unskip": {
+        "name": "Annulla il salto"
       }
     },
     "climate": {
@@ -392,6 +443,21 @@
       },
       "seat_ventilation_level_rear_right": {
         "name": "Livello ventilazione sedile posteriore destro"
+      },
+      "precondition_temperature": {
+        "name": "Temperatura del precondizionamento"
+      },
+      "precondition_lead": {
+        "name": "Anticipo del precondizionamento"
+      },
+      "precondition_cold_below": {
+        "name": "Precondizionamento: temperatura minima"
+      },
+      "departure_plan_temperature": {
+        "name": "Temperatura"
+      },
+      "departure_plan_frost_below": {
+        "name": "Soglia antigelo"
       }
     },
     "switch": {
@@ -400,6 +466,30 @@
       },
       "steering_wheel_heating": {
         "name": "Riscaldamento volante"
+      },
+      "defrost": {
+        "name": "Sbrinamento anteriore"
+      },
+      "battery_preheat": {
+        "name": "Preriscaldamento batteria (piano auto)"
+      },
+      "precondition_schedule": {
+        "name": "Piani di partenza del precondizionamento"
+      },
+      "precondition_steering_wheel": {
+        "name": "Precondizionamento: volante"
+      },
+      "precondition_defrost": {
+        "name": "Precondizionamento: sbrinamento"
+      },
+      "precondition_battery": {
+        "name": "Precondizionamento: batteria"
+      },
+      "departure_plan": {
+        "name": "Piano di partenza"
+      },
+      "departure_plan_frost": {
+        "name": "Protezione antigelo"
       }
     },
     "time": {
@@ -408,6 +498,26 @@
       },
       "charge_schedule_end": {
         "name": "Fine programma di ricarica"
+      },
+      "battery_preheat_time": {
+        "name": "Batteria pronta alle"
+      },
+      "departure_plan_time": {
+        "name": "Ora di partenza"
+      }
+    },
+    "select": {
+      "precondition_seat_heat": {
+        "name": "Precondizionamento: sedile",
+        "state": {
+          "off": "Spento",
+          "1": "1",
+          "2": "2",
+          "3": "3"
+        }
+      },
+      "precondition_weather_entity": {
+        "name": "Precondizionamento: fonte meteo"
       }
     }
   },
@@ -441,6 +551,179 @@
     },
     "command_result_failed_unreachable": {
       "message": "Il comando Mazda non è riuscito con codice risultato {code}: {message} (il veicolo non ha accettato il comando; potrebbe essere offline o occupato, riprova quando è sveglio)"
+    },
+    "device_required": {
+      "message": "Seleziona un veicolo: l'account ne ha più di uno."
+    },
+    "no_vehicle": {
+      "message": "Nessun veicolo Mazda caricato disponibile."
+    },
+    "unknown_device": {
+      "message": "Il dispositivo selezionato non è un veicolo Mazda caricato."
+    },
+    "no_control": {
+      "message": "I comandi remoti richiedono la coppia di chiavi di accesso; accedi di nuovo."
+    },
+    "invalid_control": {
+      "message": "Il nome del controllo è vuoto o punta fuori dalla famiglia di controllo."
+    },
+    "invalid_pin_attempts": {
+      "message": "PIN di controllo rifiutato. Restano {attempts} tentativi."
+    },
+    "invalid_pin": {
+      "message": "PIN di controllo rifiutato."
+    },
+    "pin_missing": {
+      "message": "Questo comando richiede il PIN di controllo."
+    },
+    "pin_locked": {
+      "message": "Il PIN di controllo è bloccato dopo troppi tentativi. Reimpostalo nell'app Mazda."
+    },
+    "battery_plan_unavailable": {
+      "message": "L'auto non segnala alcun piano di preriscaldamento della batteria."
+    },
+    "precondition_failed": {
+      "message": "Precondizionamento non riuscito: {steps}"
+    }
+  },
+  "services": {
+    "send_raw_command": {
+      "name": "Invia comando raw (diagnostica)",
+      "description": "Invia un comando firmato della famiglia cma-app-car-control/api/control/* e restituisce il risultato del veicolo. Diagnostica solo per amministratori; il veicolo esegue davvero il comando.",
+      "fields": {
+        "device_id": {
+          "name": "Veicolo",
+          "description": "Veicolo di destinazione. Obbligatorio se l'account ne ha più di uno."
+        },
+        "control": {
+          "name": "Endpoint di controllo",
+          "description": "Ultima parte del percorso di controllo, ad esempio windows, doors, trunk, air-conditioner, seats/heat o steering-wheel/heat."
+        },
+        "params": {
+          "name": "Parametri",
+          "description": "Campi JSON specifici del comando, ad esempio le chiavi command e open."
+        },
+        "needs_pin": {
+          "name": "Richiede PIN di controllo",
+          "description": "Invia il token di controllo in cache quando il comando lo richiede."
+        }
+      }
+    },
+    "start_preconditioning": {
+      "name": "Avvia precondizionamento",
+      "description": "Esegue ora il profilo di precondizionamento, con valori facoltativi.",
+      "fields": {
+        "device_id": {
+          "name": "Veicolo",
+          "description": "Veicolo di destinazione. Obbligatorio se ce ne sono più di uno."
+        },
+        "temperature": {
+          "name": "Temperatura",
+          "description": "Temperatura target dell'abitacolo in °C."
+        },
+        "duration": {
+          "name": "Durata",
+          "description": "Durata di esecuzione in minuti (5-30)."
+        },
+        "seat_heat": {
+          "name": "Sedile",
+          "description": "Livello del sedile conducente (0-3)."
+        },
+        "steering_wheel": {
+          "name": "Volante",
+          "description": "Attiva il riscaldamento del volante."
+        },
+        "defrost": {
+          "name": "Sbrinamento",
+          "description": "Attiva lo sbrinamento anteriore."
+        },
+        "battery": {
+          "name": "Batteria",
+          "description": "Sposta il piano batteria dell'auto alla partenza."
+        }
+      }
+    },
+    "stop_preconditioning": {
+      "name": "Ferma precondizionamento",
+      "description": "Spegne clima, sedile, volante e sbrinamento.",
+      "fields": {
+        "device_id": {
+          "name": "Veicolo",
+          "description": "Veicolo di destinazione. Obbligatorio se ce ne sono più di uno."
+        }
+      }
+    },
+    "skip_next_departure": {
+      "name": "Salta la prossima partenza",
+      "description": "Salta la prossima partenza programmata.",
+      "fields": {
+        "device_id": {
+          "name": "Veicolo",
+          "description": "Veicolo di destinazione. Obbligatorio se ce ne sono più di uno."
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "departure_plan": {
+      "step": {
+        "user": {
+          "title": "Piano di partenza",
+          "description": "Aggiungi ora, giorni e temperatura per il precondizionamento automatico.",
+          "data": {
+            "name": "Nome",
+            "time": "Ora di partenza",
+            "weekdays": "Giorni",
+            "temperature": "Temperatura",
+            "frost": "Protezione antigelo",
+            "frost_below": "Soglia antigelo",
+            "vehicle_id": "Veicolo"
+          }
+        },
+        "reconfigure": {
+          "title": "Modifica piano di partenza",
+          "description": "Modifica ora, giorni, temperatura o protezione antigelo.",
+          "data": {
+            "name": "Nome",
+            "time": "Ora di partenza",
+            "weekdays": "Giorni",
+            "temperature": "Temperatura",
+            "frost": "Protezione antigelo",
+            "frost_below": "Soglia antigelo"
+          }
+        }
+      },
+      "error": {
+        "name_required": "Inserisci un nome per il piano.",
+        "weekday_required": "Seleziona almeno un giorno."
+      },
+      "abort": {
+        "not_loaded": "L'integrazione non è caricata."
+      },
+      "entry_type": "Piano di partenza",
+      "initiate_flow": {
+        "user": "Aggiungi piano di partenza",
+        "reconfigure": "Modifica piano di partenza"
+      }
+    }
+  },
+  "selector": {
+    "weekday": {
+      "options": {
+        "mon": "Lunedì",
+        "tue": "Martedì",
+        "wed": "Mercoledì",
+        "thu": "Giovedì",
+        "fri": "Venerdì",
+        "sat": "Sabato",
+        "sun": "Domenica"
+      }
+    },
+    "client_profile": {
+      "options": {
+        "reference": "Riferimento live (iOS)",
+        "apk": "Profilo APK (Android)"
+      }
     }
   }
 }

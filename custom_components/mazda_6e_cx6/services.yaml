@@ -1,0 +1,121 @@
+send_raw_command:
+  name: Send raw command (diagnostics)
+  description: >-
+    Send a signed command in the cma-app-car-control/api/control/* family and
+    return the car's result. This is an administrator-only diagnostics tool for
+    live protocol verification; the car really executes the command.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Vehicle to target. Required when the account has more than one.
+      required: false
+      selector:
+        device:
+          integration: mazda_6e_cx6
+    control:
+      name: Control endpoint
+      description: >-
+        Last part of the control path, for example windows, doors, trunk,
+        air-conditioner, seats/heat or steering-wheel/heat.
+      required: true
+      example: windows
+      selector:
+        text:
+    params:
+      name: Parameters
+      description: Command-specific JSON fields, for example the command and open keys.
+      required: false
+      selector:
+        object:
+    needs_pin:
+      name: Needs control PIN
+      description: Send the cached remote-control token when the command is PIN-gated.
+      required: false
+      default: true
+      selector:
+        boolean:
+
+start_preconditioning:
+  name: Start preconditioning
+  description: >-
+    Run the preconditioning profile now, optionally overriding the temperature,
+    duration, seat, steering wheel, defrost or battery steps.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Vehicle to target. Required when more than one is loaded.
+      required: false
+      selector:
+        device:
+          integration: mazda_6e_cx6
+    temperature:
+      name: Temperature
+      description: Target cabin temperature in °C.
+      required: false
+      selector:
+        number:
+          min: 16
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+    duration:
+      name: Duration
+      description: Run time in minutes (5-30).
+      required: false
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 1
+          unit_of_measurement: min
+    seat_heat:
+      name: Seat heating
+      description: Driver seat level (0-3).
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 3
+          step: 1
+    steering_wheel:
+      name: Steering wheel heating
+      description: Turn the steering wheel heating on.
+      required: false
+      selector:
+        boolean:
+    defrost:
+      name: Defrost
+      description: Turn the front defrost on.
+      required: false
+      selector:
+        boolean:
+    battery:
+      name: Battery preheating
+      description: Move the car's battery plan to the departure.
+      required: false
+      selector:
+        boolean:
+
+stop_preconditioning:
+  name: Stop preconditioning
+  description: Turn off the climate, seat, steering wheel and defrost steps.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Vehicle to target. Required when more than one is loaded.
+      required: false
+      selector:
+        device:
+          integration: mazda_6e_cx6
+
+skip_next_departure:
+  name: Skip next departure
+  description: Skip the next scheduled departure.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Vehicle to target. Required when more than one is loaded.
+      required: false
+      selector:
+        device:
+          integration: mazda_6e_cx6

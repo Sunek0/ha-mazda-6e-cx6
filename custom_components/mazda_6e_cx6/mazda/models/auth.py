@@ -14,6 +14,10 @@ class AuthToken(BaseModel):
     ca_user_id: Optional[str] = Field(default=None, description="International CA user id if available")
     cac_user_id: Optional[str] = Field(default=None, description="International CAC user id if available")
     user_id: Optional[str] = Field(default=None, description="User ID associated with token")
+    email_verify: bool = Field(
+        default=False,
+        description="True when the gateway requires the new-device email verification code",
+    )
 
 
 class UserProfile(BaseModel):

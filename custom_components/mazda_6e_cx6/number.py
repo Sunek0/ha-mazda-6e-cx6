@@ -3,13 +3,20 @@
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.const import PERCENTAGE
+from homeassistant.const import PERCENTAGE, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import MazdaDataUpdateCoordinator
-from .entity import MazdaEntity, async_setup_control_entities
+from .entity import (
+    MazdaDeparturePlanEntity,
+    MazdaEntity,
+    MazdaPreconditionEntity,
+    async_setup_control_entities,
+)
+from .const import PLAN_FROST_BELOW, PLAN_TEMPERATURE, PLAN_VEHICLE, SUBENTRY_PLAN
 from .runtime_data import MazdaConfigEntry
+from .vehicle_model import seat_supported
 
 # Coordinator is used to centralize the data updates
 PARALLEL_UPDATES = 0
@@ -37,8 +44,13 @@ def build_control_numbers(
     entities: list[Any] = []
     if supports_charge_limit(vehicle):
         entities.append(MazdaChargeLimitNumber(coordinator, vehicle))
+    capabilities = coordinator.vehicle_capabilities(vehicle.car_id)
+    condition = coordinator.data.get(vehicle.car_id)
     for seat in SEAT_LABELS:
         for function in SEAT_FUNCTIONS:
+            kind = "heating" if function == "heating" else "ventilation"
+            if seat_supported(capabilities, condition, seat, kind) is False:
+                continue
             entities.append(MazdaSeatLevelNumber(coordinator, vehicle, seat, function))
     return entities
 
@@ -55,8 +67,105 @@ async def async_setup_entry(
     entry: MazdaConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the charge limit and seat level numbers."""
+    """Set up the charge limit, seat level and preconditioning numbers."""
     async_setup_control_entities(hass, entry, async_add_entities, build_control_numbers)
+
+    coordinator = entry.runtime_data.coordinator
+    profile_entities = []
+    for vehicle in coordinator.vehicles:
+        preconditioner = coordinator.preconditioners.get(vehicle.car_id)
+        if preconditioner is None:
+            continue
+        profile_entities.extend(
+            [
+                MazdaPreconditionNumber(
+                    coordinator,
+                    vehicle,
+                    preconditioner,
+                    "precondition_temperature",
+                    "temperature",
+                    16.0,
+                    30.0,
+                    0.5,
+                    "°C",
+                    "mdi:thermometer",
+                ),
+                MazdaPreconditionNumber(
+                    coordinator,
+                    vehicle,
+                    preconditioner,
+                    "precondition_lead",
+                    "lead",
+                    5,
+                    30,
+                    1,
+                    "min",
+                    "mdi:timer-outline",
+                ),
+                MazdaPreconditionNumber(
+                    coordinator,
+                    vehicle,
+                    preconditioner,
+                    "precondition_cold_below",
+                    "cold_below",
+                    -20.0,
+                    30.0,
+                    0.5,
+                    "°C",
+                    "mdi:snowflake-thermometer",
+                ),
+            ]
+        )
+    if profile_entities:
+        async_add_entities(profile_entities)
+
+    for subentry_id, subentry in entry.subentries.items():
+        if subentry.subentry_type != SUBENTRY_PLAN:
+            continue
+        vehicle = next(
+            (
+                candidate
+                for candidate in coordinator.vehicles
+                if candidate.car_id == subentry.data.get(PLAN_VEHICLE)
+            ),
+            None,
+        )
+        preconditioner = (
+            coordinator.preconditioners.get(vehicle.car_id) if vehicle else None
+        )
+        if vehicle is None or preconditioner is None:
+            continue
+        async_add_entities(
+            [
+                MazdaDeparturePlanNumber(
+                    coordinator,
+                    vehicle,
+                    preconditioner,
+                    subentry_id,
+                    "departure_plan_temperature",
+                    PLAN_TEMPERATURE,
+                    16.0,
+                    30.0,
+                    0.5,
+                    "°C",
+                    "mdi:thermometer",
+                ),
+                MazdaDeparturePlanNumber(
+                    coordinator,
+                    vehicle,
+                    preconditioner,
+                    subentry_id,
+                    "departure_plan_frost_below",
+                    PLAN_FROST_BELOW,
+                    -20.0,
+                    15.0,
+                    0.5,
+                    "°C",
+                    "mdi:snowflake-thermometer",
+                ),
+            ],
+            config_subentry_id=subentry_id,
+        )
 
 class MazdaChargeLimitNumber(MazdaEntity, NumberEntity):
     """Maximum battery state of charge for AC charging."""
@@ -73,7 +182,7 @@ class MazdaChargeLimitNumber(MazdaEntity, NumberEntity):
     ) -> None:
         """Initialize the charge limit number."""
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_charge_limit"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_charge_limit"
         self._attr_translation_key = "charge_limit"
 
     @property
@@ -110,7 +219,7 @@ class MazdaSeatLevelNumber(MazdaEntity, NumberEntity):
         self._function = function
         self._field = SEAT_FUNCTIONS[function][1]
         self._attr_unique_id = (
-            f"mazda_{vehicle.car_id}_seat_{seat}_{function}_control"
+            f"{vehicle.vin or vehicle.car_id}_seat_{seat}_{function}_control"
         )
         self._attr_translation_key = f"seat_{function}_level_{seat}"
         self._attr_icon = SEAT_FUNCTIONS[function][2]
@@ -146,3 +255,86 @@ class MazdaSeatLevelNumber(MazdaEntity, NumberEntity):
                 cond, self._seat, self._field, level
             ),
         )
+
+
+class MazdaPreconditionNumber(MazdaPreconditionEntity, NumberEntity):
+    """A numeric setting of the preconditioning profile."""
+
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator,
+        vehicle,
+        preconditioner,
+        translation_key: str,
+        setting: str,
+        minimum: float,
+        maximum: float,
+        step: float,
+        unit: str,
+        icon: str,
+    ) -> None:
+        """Initialize the profile number."""
+        super().__init__(coordinator, vehicle, preconditioner)
+        self._setting = setting
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_{translation_key}"
+        self._attr_translation_key = translation_key
+        self._attr_native_min_value = minimum
+        self._attr_native_max_value = maximum
+        self._attr_native_step = step
+        self._attr_native_unit_of_measurement = unit
+        self._attr_icon = icon
+
+    @property
+    def native_value(self) -> float:
+        """Return the stored profile value."""
+        return self.preconditioner.settings[self._setting]
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Store the profile value."""
+        await self.preconditioner.async_update(**{self._setting: value})
+
+
+class MazdaDeparturePlanNumber(MazdaDeparturePlanEntity, NumberEntity):
+    """A numeric setting of one departure plan."""
+
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator,
+        vehicle,
+        preconditioner,
+        subentry_id: str,
+        translation_key: str,
+        plan_key: str,
+        minimum: float,
+        maximum: float,
+        step: float,
+        unit: str,
+        icon: str,
+    ) -> None:
+        """Initialize the plan number."""
+        super().__init__(coordinator, vehicle, preconditioner, subentry_id)
+        self._plan_key = plan_key
+        self._attr_unique_id = (
+            f"{vehicle.vin or vehicle.car_id}_{subentry_id}_{translation_key}"
+        )
+        self._attr_translation_key = translation_key
+        self._attr_native_min_value = minimum
+        self._attr_native_max_value = maximum
+        self._attr_native_step = step
+        self._attr_native_unit_of_measurement = unit
+        self._attr_icon = icon
+
+    @property
+    def native_value(self) -> float:
+        """Return the plan value."""
+        return float(self.plan_data[self._plan_key])
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Store the plan value."""
+        self.update_plan(**{self._plan_key: value})

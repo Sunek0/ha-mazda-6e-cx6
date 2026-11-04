@@ -77,29 +77,35 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 
 - **Enable experimental remote controls for MQTT vehicles**: required to control climate, lights and
   horn on vehicles that report over MQTT. Without it, those vehicles stay read-only.
-- **Remote control PIN**: required for the door lock, window and trunk commands. Use the PIN created
-  with the account Home Assistant signs in with (the secondary one); a PIN created with another
-  account is rejected.
-- **Scan interval**, **API logging**, **regional environment** and **declared Android version**:
-  polling cadence and troubleshooting helpers. Leave the defaults unless you are debugging.
+- **Store control PIN** and **Remote control PIN**: the PIN is validated against the account before
+  it is saved. The door lock can also ask for it on demand; windows and the trunk need it stored
+  because Home Assistant covers cannot prompt. Use the PIN created with the account Home Assistant
+  signs in with (the secondary one); a PIN created with another account is rejected.
+- **Scan interval** (`1-60` minutes, default `5`), **API logging**, **regional environment**
+  (Europe, preproduction or Asia/Pacific), **client identification profile** and **declared Android
+  version** (APK profile only): polling cadence and troubleshooting helpers. Leave the defaults
+  unless you are debugging.
 
 ## Supported features
 
 ### Authentication and session
 
-- Email and password login, with the email verification code flow as an alternative, automatic token
-  refresh and a reauthentication flow.
+- Email and password login, with a new-device email verification step when Mazda does not trust the
+  device, the email verification code flow as an alternative, automatic token refresh and a
+  reauthentication flow. One config entry represents the whole account and loads every vehicle.
 - The account vehicle list is re-checked at most every ten minutes, so a vehicle added to or
   removed from the account appears (or disappears) without reloading the entry by hand.
-- Integration options for the scan interval, API logging, the regional environment and the declared
-  Android version.
+- Integration options for the scan interval in minutes, API logging, the regional environment, the
+  client identification profile and the declared Android version.
 
 ### Telemetry
 
 - REST telemetry: battery and range, charging state and currents, AC/DC gun flags, remaining
   charge time, charge limit, charge schedule and plan, doors, windows, climate, seats, tires and
-  lamps. The charging state is the `ChrgSts` enum (`0`-`5`) and only states `3`/`4` count as
-  charging.
+  lamps. MQTT uses the `ChrgSts` enum (`0`-`5`, only `3`/`4` charging) and REST accepts the app's
+  `0/4/6/7` completed/charging/paused states; the state sensors expose human-readable labels and
+  keep the raw code as an attribute.
+- A missing door, window, lamp or charger field is shown as unknown, never as closed or off.
 - Charging sessions: the charging sensor exposes the current and last session (start/end time,
   battery level and range) and the integration reads only charging vehicles every ten minutes.
 - MQTT telemetry for MQTT-backed vehicles through the CA gateway, including the mileage fields.
@@ -112,10 +118,44 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 
 - Signed REST commands: climate, door lock, windows, trunk, charge limit, charge schedule, departure
   plans, lights and horn.
-- Comfort commands: seat heating and ventilation levels and steering-wheel heating.
-- The door lock, window and trunk commands require the remote control PIN created with the account
-  Home Assistant signs in with; their entities are only created once the PIN is saved in the
-  integration options.
+- Comfort commands: seat heating and ventilation levels, steering-wheel heating and front defrost.
+- Climate shows the interior temperature and supports on/off; changing the temperature while the
+  climate is off only stores it, so turning it on uses that value without starting it by surprise.
+  Remote climate runs for 15 minutes, matching the live-tested profile.
+- The door lock is created with the login keypair and asks for the six-digit control PIN when none
+  is stored; stored-PIN entries lock without a prompt. Windows and the trunk stay visible without a
+  stored PIN and report a translated missing-PIN error when used.
+- Seat controls, find-car buttons and charging-schedule entities are only created when the car
+  declares the matching capability or reports the plan.
+- The car's own battery preheating plan is exposed as a switch and a time entity when the vehicle
+  reports it; enabling uses `heating-plans/update-plan`, disabling uses `plan-availability`, and the
+  plan is refreshed on every poll. The switch and time entities are created when the plan is
+  present at setup; if the car starts reporting a plan later, reload the entry once.
+- The charging-schedule switch toggles through `charge/validity`; editing a time preserves the
+  plan's `endSwitch` and uses the plan timezone or the local offset.
+
+### Preconditioning
+
+- **Departure plans** are config subentries (*Add departure plan* on the integration page): name,
+  time, weekdays, temperature and optional frost protection. Each plan gets its own device with a
+  switch, a departure time, a temperature and a frost threshold.
+- The **profile** controls the automatic runs: enabled, lead time (5-30 min), target temperature,
+  driver seat heating, steering-wheel heating, defrost, battery preheating, weather source and a
+  minimum temperature. These settings are stored in Home Assistant and survive restarts.
+- **Weather-aware runs**: with a `weather.*` source, a plan only runs when the hourly forecast at
+  departure is below the profile minimum, falling back to the day's low when the departure lies
+  beyond the hourly forecast; a forecast that cannot be read never blocks the run. **Frost
+  protection** adds defrost and steering-wheel heating when the plan threshold is met.
+- **Skip next departure** and **Undo skip** buttons are available, and switching a plan or the
+  schedule on clears a pending skip. The last run is exposed on the next-departure sensor. Start and
+  stop buttons report failed steps with a translated error. Every run fires the
+  `mazda_preconditioning` event with the action, source, departure, plan, frost flag and failed
+  steps.
+- Services for automations: `mazda_6e_cx6.start_preconditioning` (optional temperature, duration,
+  seat, steering wheel, defrost and battery overrides), `stop_preconditioning` and
+  `skip_next_departure`. A `device_id` is only needed with several cars.
+- Dashboard entities include next departure, next start, forecast at departure, start/stop/skip/undo
+  buttons, the profile numbers and selects, and the schedule/profile switches.
 
 ### Vehicle image
 
@@ -127,6 +167,25 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 
 - Redacted diagnostics download with the mapped telemetry, the raw payloads, the unmapped MQTT keys
   and the per-vehicle capability codes reported by the app backend.
+- The administrator-only `mazda_6e_cx6.send_raw_command` service sends a signed
+  `cma-app-car-control/api/control/*` command and returns the car's answer. It is a live
+  verification tool for the protocol, **not** a normal automation API, and the car really executes
+  the command:
+
+  ```yaml
+  action: mazda_6e_cx6.send_raw_command
+  data:
+    control: windows
+    params:
+      command: window
+      open: false
+    needs_pin: true
+  response_variable: raw_result
+  ```
+
+  The service uses `SupportsResponse.ONLY`, so a `response_variable` is required. `device_id` is
+  only needed with multiple cars. The service is restricted to administrators, redacts credential
+  keys from the returned payload and never returns the control PIN or session tokens.
 
 ## Troubleshooting
 
@@ -139,6 +198,12 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 - **"Remote control PIN is not set" although a PIN is configured in Home Assistant**: the PIN was
   not created in the account Home Assistant uses. Sign in to the app with that account, create the
   PIN (step 4 above) and save it again in the integration options.
+- **The lock asks for a PIN on every action**: enable **Store control PIN** and save it; windows and
+  the trunk only work with a stored PIN.
+- **Upgrading from 0.2**: the integration now stores one account entry, uses VIN-based device and
+  unique ids and stores the scan interval in minutes. Existing entity ids are preserved by an
+  in-place registry migration; the old `vehicle_id` is kept only as a cleanup fallback and the VIN
+  is adopted automatically.
 - **Home Assistant asks to reauthenticate**: the session was invalidated from the app or another
   device. Sign in again; using the secondary account avoids most of these.
 - **Values look stale**: the vehicle only reports telemetry while it is awake; the integration shows

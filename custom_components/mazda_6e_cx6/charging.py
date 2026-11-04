@@ -39,20 +39,22 @@ _END_FIELDS = ("end", "end_level", "end_range")
 def charging_flag(condition: Any) -> Optional[bool]:
     """Return whether a condition reports the car charging (``None`` = unknown).
 
-    The S05 reports ``ChrgSts`` as a charging-state enum whose connected-only
-    values (1 and 2) used to read as "charging": for those snapshots only the
-    charging states 3 and 4 are on. State 5 (charge stopped with the cable
-    connected) is also off. Vehicles that do not report ``ChrgSts`` (the SDA
-    broker, the REST condition) keep the previous any-non-zero behaviour until
-    their enum is confirmed.
+    MQTT ``ChrgSts`` uses the CMA ``0``-``5`` enum (only 3/4 charge); the
+    REST app observed live uses ``6`` for charging and ``4``/``7`` for
+    completed/paused. Other values are not treated as charging.
     """
     status = condition.battery.charging_status
     if status is None:
         return None
-    raw = getattr(condition, "mqtt_raw_data", None) or {}
-    if "ChrgSts" in raw:
+    if getattr(condition, "mqtt_raw_data", None) is not None:
         return charge_is_active(status)
-    return str(status) not in ("0", "None")
+    # The REST app observed by the live reference reports 6 for charging and
+    # 4/7 for completed/paused; keep the CMA 0-5 states as the fallback.
+    if str(status) == "6":
+        return True
+    if str(status) in ("4", "7"):
+        return False
+    return charge_is_active(status)
 
 
 def _number(value: Any) -> Optional[float]:

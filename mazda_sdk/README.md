@@ -16,10 +16,12 @@ Changan Deepal L07 and S07 twins). It talks to the CMA gateway the **MAZDA 6e & 
 
 - ⚡ **Async:** built on `httpx` and `asyncio`.
 - 🔐 **Authentication:** email login with a verification code or a password (`cma-app-auth`), with
-  the RSA encryption the app uses, the `/v2` route variants, session refresh and logout.
+  the RSA encryption the app uses, the `/v2` password route by default, the new-device email
+  verification flow, session refresh and logout.
 - 🚗 **Telemetry:** vehicle list, function configuration and condition (battery and charge state,
   AC/DC gun flags, charge currents, range, odometer, doors, windows, climate, seats, tires and fuel
-  on PHEVs). The charging state is the `ChrgSts` enum (`0`-`5`), not a non-zero flag.
+  on PHEVs). MQTT uses the `ChrgSts` enum (`0`-`5`); REST also accepts the app's `0/4/6/7`
+  completed/charging/paused states, never a non-zero flag.
 - 📅 **Plans:** read the stored departure and heating plans, and write charge, departure and
   heating-plan commands.
 - 📡 **MQTT:** CA bootstrap (`getConnConf`, `appGetCarConfFunc`, `getAuthTokenByUserId`) and live
@@ -63,10 +65,11 @@ also run from a clean checkout with any interpreter that has the runtime depende
 | --- | --- | --- |
 | `prod_eu` (default) | `https://cma-m.iov.changanauto.com.de/cma-app-gw` | `https://ca-m.iov.changanauto.com.de/user-apigw` |
 | `preprod_eu` | `https://cma-m-uat.iov.changanauto.com.de/cma-app-gw` | `https://ca-m-uat.iov.changanauto.com.de/user-apigw` |
+| `asia` | `https://cma.iov.changanauto.sg/cma-app-gw` | `https://ca-m.iov.changanauto.sg/user-apigw` |
 
-The SDK identifies itself with `appid: com.cma.mazda.eu` and `appversion: V1.2.0` (the EU
-production values from the app's `MazdaEnvBean`). The app's ASEAN environments (`prod_g_new`,
-`preprod_g_new`) are not implemented.
+The SDK defaults to the live-tested reference identification profile (`appid: cma`, `appversion:
+V1.2.3`, iOS headers). Set `client_profile="apk"` to send the APK-derived Android profile
+(`com.cma.mazda.eu`, `V1.2.0`). The EU values come from the app's `MazdaEnvBean`; the Asia hosts and `com.cma.mazda.sg` app id come from its APK ASEAN environment and the CA host is not verified live.
 
 ## Quickstart: password login
 
@@ -78,7 +81,11 @@ from mazda import MazdaClient
 
 async def main() -> None:
     async with MazdaClient(country="ES") as client:
-        await client.login_with_email_password("you@example.com", "test-password")
+        token = await client.login_with_email_password("you@example.com", "test-password")
+        if token.email_verify:
+            await client.request_device_code("you@example.com")
+            code = input("Verification code received by email: ").strip()
+            await client.verify_device_code("you@example.com", code)
 
         vehicles = await client.get_vehicles()
         for vehicle in vehicles:
@@ -93,9 +100,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The password-login request body is recovered from the app and **not verified** against live
-traffic; the app also exposes `/v2` route variants, which the SDK uses with `use_v2=True`. The
-verification-code flow below is the documented path.
+The password login uses the app's `/v2` route by default and sends `loginTime`; pass
+`use_v2=False` only for the v1 fallback, which keeps `salesCountry`. When the gateway does not
+trust the `deviceid` yet, the login result carries `email_verify=True`: request the device code,
+ask the user for it and call `verify_device_code` before reading vehicles. The password-login body
+is based on third-party live evidence and our own capture is still pending.
 
 Runnable example: `python mazda_sdk/examples/basic_status.py` (reads `MAZDA_EMAIL` and
 `MAZDA_PASSWORD` from the environment).

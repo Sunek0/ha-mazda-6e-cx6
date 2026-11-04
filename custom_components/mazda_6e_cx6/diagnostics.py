@@ -25,6 +25,7 @@ from .const import (
 )
 from .mazda import VehicleCondition
 from .mazda.mqtt import unmapped_mqtt_keys
+from .mazda.redact import redact_for_log
 from .runtime_data import MazdaConfigEntry
 
 TO_REDACT = {
@@ -37,10 +38,21 @@ TO_REDACT = {
     CONF_REFRESH_TOKEN,
     CONF_USER_ID,
     "vin",
+    "car_id",
+    "carId",
+    "vehicleId",
+    "car_name",
+    "carName",
+    "nickName",
+    "license_plate",
+    "licensePlate",
+    "plate_number",
+    "plateNumber",
     "thumbnail_url",
     "image_url",
     "imgUrl",
     "vehicle_id",
+    "vehicle_ids",
     # Location-like keys that must never leave the installation raw.
     "latitude",
     "longitude",
@@ -82,15 +94,22 @@ async def async_get_config_entry_diagnostics(
     """Return diagnostics for a Mazda config entry."""
     coordinator = entry.runtime_data.coordinator
     conditions: dict[str, VehicleCondition] = coordinator.data or {}
+    labels = {
+        vehicle.car_id: f"vehicle_{index}"
+        for index, vehicle in enumerate(coordinator.vehicles)
+    }
 
     capabilities: dict[str, Any] = {}
     for vehicle in coordinator.vehicles:
         vehicle_capabilities = coordinator.vehicle_capabilities(vehicle.car_id)
-        capabilities[vehicle.car_id] = (
+        capabilities[labels[vehicle.car_id]] = (
             vehicle_capabilities.model_dump(mode="json")
             if vehicle_capabilities is not None
             else None
         )
+
+    def _label(car_id: str) -> str:
+        return labels.get(car_id, "vehicle_unknown")
 
     report = {
         "vehicles": [_vehicle_data(vehicle) for vehicle in coordinator.vehicles],
@@ -98,18 +117,19 @@ async def async_get_config_entry_diagnostics(
         "config_entry_options": dict(entry.options),
         "capabilities": capabilities,
         "mapped_telemetry": {
-            car_id: _condition_dump(condition)
+            _label(car_id): _condition_dump(condition)
             for car_id, condition in conditions.items()
         },
         "raw_rest": {
-            car_id: condition.raw_data for car_id, condition in conditions.items()
+            _label(car_id): redact_for_log(condition.raw_data)
+            for car_id, condition in conditions.items()
         },
         "raw_mqtt": {
-            car_id: condition.mqtt_raw_data
+            _label(car_id): redact_for_log(condition.mqtt_raw_data)
             for car_id, condition in conditions.items()
         },
         "unmapped_mqtt_keys": {
-            car_id: sorted(unmapped_mqtt_keys(condition.mqtt_raw_data or {}))
+            _label(car_id): sorted(unmapped_mqtt_keys(condition.mqtt_raw_data or {}))
             for car_id, condition in conditions.items()
             if condition.mqtt_raw_data
         },

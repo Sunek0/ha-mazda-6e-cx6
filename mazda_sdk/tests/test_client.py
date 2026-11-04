@@ -21,6 +21,7 @@ from mazda import (
     MazdaCommandNotReady,
     MazdaConnectionError,
     MazdaClient,
+    MazdaPinError,
     MazdaRateLimitError,
     SeatCapabilities,
     VehicleCapabilities,
@@ -60,6 +61,7 @@ from mazda.endpoints import (
     MAZDA_DEPARTURE_PLAN_LIST,
     MAZDA_DEPARTURE_VALIDITY,
     MAZDA_GET_MY_CARS,
+    MAZDA_GET_MY_CARS_FALLBACK,
     MAZDA_GET_SECURITY_CODE_STATUS,
     MAZDA_GET_SERIAL_NO,
     MAZDA_HEATING_PLAN_ADD,
@@ -76,9 +78,12 @@ from mazda.endpoints import (
     MAZDA_GET_VEHICLE_CONDITION,
     MAZDA_LOGIN_BY_EMAIL_CODE,
     MAZDA_LOGIN_BY_EMAIL_PASSWORD,
+    MAZDA_LOGIN_BY_EMAIL_PASSWORD_V2,
     MAZDA_LOGOUT,
     MAZDA_REFRESH_TOKEN,
     MAZDA_SEND_EMAIL_CODE,
+    MAZDA_SEND_DEVICE_CODE,
+    MAZDA_VERIFY_DEVICE_CODE,
 )
 
 EMAIL = "test.user@example.com"
@@ -289,10 +294,11 @@ async def test_request_email_code_encrypts_email_and_sends_app_headers():
 
     assert captured["method"] == "POST"
     assert captured["url"].path == MAZDA_SEND_EMAIL_CODE
-    assert captured["headers"]["appid"] == "com.cma.mazda.eu"
-    assert captured["headers"]["appversion"] == "V1.2.0"
-    assert captured["headers"]["x-os-version"] == "9"
-    assert captured["headers"]["selectcountry"] == "GB"
+    assert captured["headers"]["appid"] == "cma"
+    assert captured["headers"]["appversion"] == "V1.2.3"
+    assert captured["headers"]["apptype"] == "IOS"
+    assert "x-os-version" not in captured["headers"]
+    assert "selectcountry" not in captured["headers"]
     assert captured["headers"]["deviceid"] == "test-device-id"
     assert captured["body"]["type"] == "0"
     assert EMAIL not in captured["body"]["email"]
@@ -511,7 +517,7 @@ def test_ensure_pub_key_caller_key_does_not_replace_stored_material():
 
 
 @pytest.mark.asyncio
-async def test_login_with_email_password_encrypts_body_and_stores_tokens():
+async def test_login_with_email_password_uses_v2_body_and_stores_tokens():
     captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -530,13 +536,104 @@ async def test_login_with_email_password_encrypts_body_and_stores_tokens():
     token = await client.login_with_email_password(EMAIL, "secret-password")
     await client.close()
 
-    assert captured["path"] == MAZDA_LOGIN_BY_EMAIL_PASSWORD
-    assert captured["body"]["salesCountry"] == "GB"
+    assert captured["path"] == MAZDA_LOGIN_BY_EMAIL_PASSWORD_V2
+    assert captured["body"]["loginTime"].isdigit()
+    assert "salesCountry" not in captured["body"]
     assert captured["body"]["pubKey"]
     assert EMAIL not in captured["body"]["email"]
     assert "secret-password" not in captured["body"]["password"]
     assert token.access_token == "test_token_123"
+    assert token.email_verify is False
     assert client.access_token == "test_token_123"
+
+
+@pytest.mark.asyncio
+async def test_login_with_email_password_v1_fallback_keeps_sales_country():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"token": "test_token_123"}}
+        )
+
+    client = _client(handler)
+    await client.login_with_email_password(EMAIL, "secret-password", use_v2=False)
+    await client.close()
+
+    assert captured["path"] == MAZDA_LOGIN_BY_EMAIL_PASSWORD
+    assert captured["body"]["salesCountry"] == "GB"
+    assert "loginTime" not in captured["body"]
+
+
+@pytest.mark.asyncio
+async def test_login_reports_pending_device_verification():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": {
+                    "token": "test_token_123",
+                    "refreshToken": "test_refresh_123",
+                    "emailVerify": True,
+                },
+            },
+        )
+
+    client = _client(handler)
+    token = await client.login_with_email_password(EMAIL, "secret-password")
+    await client.close()
+
+    assert token.email_verify is True
+    assert client.email_verify is True
+    assert client.access_token == "test_token_123"
+
+
+@pytest.mark.asyncio
+async def test_request_and_verify_device_code():
+    captured: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"success": True, "code": "0", "data": True})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.email_verify = True
+    await client.request_device_code(EMAIL)
+    await client.verify_device_code(EMAIL, " 123456 ")
+    await client.close()
+
+    send_path, send_body = captured[0]
+    assert send_path == MAZDA_SEND_DEVICE_CODE
+    assert send_body["type"] == "1"
+    assert send_body["deviceName"]
+    assert send_body["loginTime"].isdigit()
+    assert EMAIL not in send_body["email"]
+
+    verify_path, verify_body = captured[1]
+    assert verify_path == MAZDA_VERIFY_DEVICE_CODE
+    assert verify_body["type"] == "3"
+    assert verify_body["authCode"] == "123456"
+    assert verify_body["deviceName"]
+    assert verify_body["deviceModel"]
+    assert verify_body["lastLoginTime"].isdigit()
+    assert EMAIL not in verify_body["email"]
+    assert client.email_verify is False
+
+
+@pytest.mark.asyncio
+async def test_verify_device_code_rejected_raises_api_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": False})
+
+    client = _client(handler)
+    with pytest.raises(MazdaAPIError):
+        await client.verify_device_code(EMAIL, "000000")
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -650,7 +747,14 @@ async def test_authorization_includes_cac_token():
         captured["tsp"] = request.headers.get("X-Tsp-User-Token")
         captured["vcs"] = request.headers.get("X-VCS-User-Token")
         captured["path"] = request.url.path
-        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"carId": "test-car-1", "vin": "TESTVIN123"}],
+            },
+        )
 
     client = _client(handler)
     client.access_token = "test_token_123"
@@ -672,7 +776,14 @@ async def test_tsp_headers_use_access_token_without_cac():
         captured["tsp"] = request.headers.get("X-Tsp-User-Token")
         captured["vcs"] = request.headers.get("X-VCS-User-Token")
         captured["auth"] = request.headers.get("authorization")
-        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"carId": "test-car-1", "vin": "TESTVIN123"}],
+            },
+        )
 
     client = _client(handler)
     client.access_token = "test_token_123"
@@ -729,6 +840,155 @@ async def test_get_vehicles_maps_international_fields():
     assert vehicle.thumbnail_url == "https://img.example/test.png"
     assert vehicle.protocol_type == "MQTT"
     assert vehicles[1].thumbnail_url == "https://img.example/s05.png"
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_falls_back_to_the_vehicle_route():
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        if request.url.path == MAZDA_GET_MY_CARS:
+            data = []
+        else:
+            data = [{"carId": "test-car-1", "vin": "TESTVIN123"}]
+        return httpx.Response(200, json={"success": True, "code": "0", "data": data})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert captured == [MAZDA_GET_MY_CARS, MAZDA_GET_MY_CARS_FALLBACK]
+    assert len(vehicles) == 1
+    assert vehicles[0].vin == "TESTVIN123"
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_falls_back_when_the_first_route_has_no_usable_vehicle():
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        if request.url.path == MAZDA_GET_MY_CARS:
+            data = [{"seriesName": "incomplete row"}]
+        else:
+            data = [{"carId": "test-car-1", "vin": "TESTVIN123"}]
+        return httpx.Response(200, json={"success": True, "code": "0", "data": data})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert captured == [MAZDA_GET_MY_CARS, MAZDA_GET_MY_CARS_FALLBACK]
+    assert vehicles[0].vin == "TESTVIN123"
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_keeps_a_car_id_only_row():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"vehicleId": "test-car-1", "seriesName": "Mazda 6e"}],
+            },
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert len(vehicles) == 1
+    assert vehicles[0].car_id == "test-car-1"
+    assert vehicles[0].vin == ""
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_returns_empty_when_both_routes_are_empty():
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert captured == [MAZDA_GET_MY_CARS, MAZDA_GET_MY_CARS_FALLBACK]
+    assert vehicles == []
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_propagates_the_fallback_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == MAZDA_GET_MY_CARS:
+            return httpx.Response(
+                200, json={"success": True, "code": "0", "data": []}
+            )
+        return httpx.Response(
+            200,
+            json={"success": False, "code": "HW_1_1_01_001", "msg": "Operation failed"},
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(MazdaAPIError) as err:
+        await client.get_vehicles()
+    await client.close()
+
+    assert err.value.code == "HW_1_1_01_001"
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_falls_back_after_a_primary_business_error():
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        if request.url.path == MAZDA_GET_MY_CARS:
+            return httpx.Response(
+                200,
+                json={"success": False, "code": "APP_1_1_01_001", "msg": "route unavailable"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"carId": "test-car-1", "vin": "TESTVIN123"}],
+            },
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert captured == [MAZDA_GET_MY_CARS, MAZDA_GET_MY_CARS_FALLBACK]
+    assert vehicles[0].vin == "TESTVIN123"
+
+
+@pytest.mark.asyncio
+async def test_get_vehicles_does_not_fallback_on_rate_limit():
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(429, headers={"Retry-After": "60"}, json={})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(MazdaRateLimitError):
+        await client.get_vehicles()
+    await client.close()
+
+    assert captured == [MAZDA_GET_MY_CARS]
 
 
 @pytest.mark.asyncio
@@ -939,17 +1199,17 @@ async def test_get_vehicle_condition_defaults_for_missing_groups():
     await client.close()
 
     assert condition.battery.soc_percentage is None
-    assert condition.doors.locked is True
-    assert condition.doors.driver_door_open is False
+    assert condition.doors.locked is None
+    assert condition.doors.driver_door_open is None
     assert condition.climate.power_on is None
     assert condition.climate.steering_wheel_heater_on is None
     assert condition.climate.steering_wheel_heater_level is None
-    assert condition.windows.front_left_open is False
-    assert condition.windows.rear_right_open is False
+    assert condition.windows.front_left_open is None
+    assert condition.windows.rear_right_open is None
     assert condition.seats.front_left.heating_level is None
     assert condition.seats.front_right.ventilation_level is None
     assert condition.tires.front_left.pressure_bar is None
-    assert condition.tires.rear_right.alarm is False
+    assert condition.tires.rear_right.alarm is None
     assert condition.mileage_yesterday_km is None
     assert condition.trip_mileage_km is None
 
@@ -963,7 +1223,7 @@ async def test_get_vehicle_condition_maps_extended_telemetry():
             "leftBack": {"pressure": 245},
             "rightBack": {"pressure": 180, "alarm": 1},
         },
-        "window": {"windows": [1, 0, 0, 0]},
+        "window": {"windows": [0, 0, 1, 0]},
         "seat": {
             "leftFront": {"heatStatus": 2, "ventStatus": 1},
             "rightFront": {"heatStatus": 0, "ventStatus": 0},
@@ -986,7 +1246,7 @@ async def test_get_vehicle_condition_maps_extended_telemetry():
     assert condition.tires.front_right.pressure_bar == 2.39
     assert condition.tires.rear_right.pressure_bar == 1.8
     assert condition.tires.rear_right.alarm is True
-    assert condition.tires.rear_left.alarm is False
+    assert condition.tires.rear_left.alarm is None
     assert condition.windows.front_left_open is True
     assert condition.windows.front_right_open is False
     assert condition.seats.front_left.heating_level == 2
@@ -996,6 +1256,24 @@ async def test_get_vehicle_condition_maps_extended_telemetry():
     assert condition.seats.rear_right.heating_level == 0
     assert condition.climate.steering_wheel_heater_on is True
     assert condition.climate.steering_wheel_heater_level == 3
+
+
+@pytest.mark.asyncio
+async def test_window_array_maps_rear_windows_first():
+    payload = {"window": {"windows": [1, 0, 0, 0]}}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("test-car-1")
+    await client.close()
+
+    assert condition.windows.rear_left_open is True
+    assert condition.windows.rear_right_open is False
+    assert condition.windows.front_left_open is False
+    assert condition.windows.front_right_open is False
 
 
 @pytest.mark.asyncio
@@ -1324,8 +1602,8 @@ async def test_control_air_conditioner_signs_and_returns_command_id():
     assert body["command"] == "air"
     assert body["enabled"] is True
     assert body["targetTemp"] == 220
-    assert body["runTime"] == 30
-    assert body["windMode"] == 1
+    assert body["runTime"] == 15
+    assert "windMode" not in body
     assert body["seriralNo"] == "SN123"
     assert body["vehicleId"] == "car-1"
     assert "rcToken" not in body
@@ -1333,11 +1611,35 @@ async def test_control_air_conditioner_signs_and_returns_command_id():
     public_key.verify(
         base64.b64decode(body["sign"]),
         (
-            "enabled=true&runTime=30&seriralNo=SN123&targetTemp=220"
-            "&vehicleId=car-1&windMode=1"
+            "enabled=true&runTime=15&seriralNo=SN123&targetTemp=220"
+            "&vehicleId=car-1"
         ).encode(),
         padding.PKCS1v15(),
         hashes.SHA256(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_control_air_conditioner_can_send_the_apk_shape():
+    private_pem, public_key = _login_keypair()
+    captured: dict = {}
+    client = _client(_command_handler(public_key, captured))
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+
+    await client.control_air_conditioner(
+        "car-1", True, 22.0, run_time=30, wind_mode=1
+    )
+    await client.close()
+
+    body = captured["body"]
+    assert body["runTime"] == 30
+    assert body["windMode"] == 1
+    _verify_signature(
+        body,
+        "enabled=true&runTime=30&seriralNo=SN123&targetTemp=220"
+        "&vehicleId=car-1&windMode=1",
+        public_key,
     )
 
 
@@ -2459,7 +2761,7 @@ async def test_get_vehicle_condition_maps_extended_status_groups():
     assert condition.climate.air_quality_level == 3
     assert condition.climate.defrost_on is True
     assert condition.climate.fan_level is None
-    assert condition.doors.hood_open is False
+    assert condition.doors.hood_open is None
     assert condition.battery.dc_gun_connected is False
     assert condition.battery.ac_charge_current_a == 16.2
     assert condition.battery.charge_current_a == 16.2
@@ -2474,8 +2776,8 @@ async def test_get_vehicle_condition_maps_extended_status_groups():
     assert condition.lamps.position_lamp is True
     assert condition.lamps.right_turn is True
     assert condition.lamps.low_beam is False
-    assert condition.lamps.front_fog is False
-    assert condition.lamps.rear_fog is False
+    assert condition.lamps.front_fog is None
+    assert condition.lamps.rear_fog is None
 
 
 @pytest.mark.parametrize(
@@ -2551,7 +2853,7 @@ async def test_get_vehicle_condition_maps_connected_guns():
     await client.close()
 
     assert condition.battery.charger_connected is False
-    assert condition.battery.dc_gun_connected is True
+    assert condition.battery.dc_gun_connected is False
 
 
 @pytest.mark.asyncio
@@ -2573,7 +2875,7 @@ async def test_get_vehicle_condition_charging_wins_over_connection_state():
     await client.close()
 
     assert condition.battery.charger_connected is True
-    assert condition.battery.dc_gun_connected is False
+    assert condition.battery.dc_gun_connected is True
 
 
 @pytest.mark.asyncio
@@ -2662,10 +2964,115 @@ async def test_control_doors_payload_requires_rc_token():
         "open=true&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
         public_key,
     )
+    assert captured["check_calls"] == 1
 
 
 @pytest.mark.asyncio
-async def test_control_windows_payload_omits_command():
+async def test_control_doors_uses_a_per_call_pin():
+    private_pem, public_key = _login_keypair()
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == MAZDA_GET_SECURITY_CODE_STATUS:
+            return httpx.Response(
+                200, json={"success": True, "code": "0", "data": {"retryQuantity": 3}}
+            )
+        if path == MAZDA_CHECK_CONTROL_CODE:
+            captured["pin_body"] = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={"success": True, "code": "0", "data": {"rcToken": "rc-pin"}},
+            )
+        if path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": _encrypted_serial(public_key, "SN123"),
+                },
+            )
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"commandId": "cmd-1"}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    # A stale token must not be reused when the caller supplies a PIN.
+    client.rc_token = "stale-token"
+
+    await client.control_doors("car-1", False, pin="654321")
+    await client.close()
+
+    body = captured["body"]
+    assert body["rcToken"] == "rc-pin"
+    assert "654321" not in captured["pin_body"]["safeCode"]
+    _verify_signature(
+        body,
+        "open=false&rcToken=rc-pin&seriralNo=SN123&vehicleId=car-1",
+        public_key,
+    )
+
+
+@pytest.mark.asyncio
+async def test_control_doors_without_any_pin_raises_not_ready():
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"success": True, "code": "0", "data": {}})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = _login_keypair()[0]
+    with pytest.raises(MazdaCommandNotReady):
+        await client.control_doors("car-1", True)
+    await client.close()
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_control_doors_wrong_per_call_pin_reports_attempts_left():
+    private_pem, _ = _login_keypair()
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if path == MAZDA_GET_SECURITY_CODE_STATUS:
+            return httpx.Response(
+                200, json={"success": True, "code": "0", "data": {"retryQuantity": 2}}
+            )
+        if path == MAZDA_CHECK_CONTROL_CODE:
+            return httpx.Response(
+                200,
+                json={
+                    "success": False,
+                    "code": "APP_1_1_05_001",
+                    "msg": "wrong code",
+                },
+            )
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"commandId": "cmd-1"}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    with pytest.raises(MazdaPinError) as err:
+        await client.control_doors("car-1", True, pin="000000")
+    await client.close()
+
+    assert err.value.attempts_left == 1
+    assert MAZDA_CONTROL_DOORS not in calls
+
+
+@pytest.mark.asyncio
+async def test_control_windows_payload_omits_command_and_open_type():
     private_pem, public_key = _login_keypair()
     captured: dict = {}
     client = _client(_command_handler(public_key, captured))
@@ -2680,12 +3087,180 @@ async def test_control_windows_payload_omits_command():
     body = captured["body"]
     assert body["command"] == "window"
     assert body["open"] is False
+    assert "openType" not in body
+    _verify_signature(
+        body,
+        "open=false&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
+        public_key,
+    )
+
+
+@pytest.mark.asyncio
+async def test_control_windows_accepts_explicit_open_type_override():
+    private_pem, public_key = _login_keypair()
+    captured: dict = {}
+    client = _client(_command_handler(public_key, captured))
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "rc-1"
+
+    await client.control_windows("car-1", False, open_type=10)
+    await client.close()
+
+    body = captured["body"]
     assert body["openType"] == 10
     _verify_signature(
         body,
         "open=false&openType=10&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
         public_key,
     )
+
+
+@pytest.mark.asyncio
+async def test_send_raw_command_returns_the_control_result():
+    private_pem, public_key = _login_keypair()
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": _encrypted_serial(public_key, "SN123"),
+                },
+            )
+        if path == MAZDA_CONTROL_RESULT:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": {"resultCode": 0, "errorMsg": ""},
+                },
+            )
+        captured["path"] = path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"commandId": "cmd-1"}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "rc-1"
+    result = await client.send_raw_command(
+        "car-1", "windows", {"command": "window", "open": False}
+    )
+    await client.close()
+
+    assert captured["path"] == MAZDA_CONTROL_WINDOWS
+    assert captured["body"]["open"] is False
+    assert captured["body"]["command"] == "window"
+    assert captured["body"]["rcToken"] == "rc-1"
+    _verify_signature(
+        captured["body"],
+        "open=false&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
+        public_key,
+    )
+    assert result.command_id == "cmd-1"
+    assert result.result is not None
+    assert result.result.status.value == "success"
+
+
+@pytest.mark.asyncio
+async def test_send_raw_command_rejects_a_path_outside_the_control_family():
+    client = _client(lambda request: httpx.Response(200, json={}))
+    for control in ("../auth/login", "", "wind ows", "ventanas\u00f1"):
+        with pytest.raises(ValueError):
+            await client.send_raw_command("car-1", control, {})
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_send_raw_command_rejects_non_positive_timing():
+    client = _client(lambda request: httpx.Response(200, json={}))
+    for timeout, interval in ((0, 1), (1, 0), (-1, 1), (1, -1)):
+        with pytest.raises(ValueError):
+            await client.send_raw_command(
+                "car-1", "windows", {}, timeout=timeout, interval=interval
+            )
+    for timeout, interval in ((float("nan"), 1), (1, float("inf"))):
+        with pytest.raises(ValueError):
+            await client.send_raw_command(
+                "car-1", "windows", {}, timeout=timeout, interval=interval
+            )
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_send_raw_command_times_out_on_a_pending_result():
+    private_pem, public_key = _login_keypair()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": _encrypted_serial(public_key, "SN123"),
+                },
+            )
+        if request.url.path == MAZDA_CONTROL_RESULT:
+            return httpx.Response(
+                200,
+                json={"success": True, "code": "0", "data": {"resultCode": -100}},
+            )
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"commandId": "cmd-1"}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "rc-1"
+    with pytest.raises(MazdaAPIError) as err:
+        await client.send_raw_command(
+            "car-1", "windows", {}, timeout=0.01, interval=0.001
+        )
+    await client.close()
+
+    assert "did not confirm" in str(err.value)
+    assert err.value.code is None
+
+
+@pytest.mark.asyncio
+async def test_send_raw_command_can_skip_waiting():
+    private_pem, public_key = _login_keypair()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": _encrypted_serial(public_key, "SN123"),
+                },
+            )
+        return httpx.Response(
+            200, json={"success": True, "code": "0", "data": {"commandId": "cmd-1"}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "rc-1"
+    result = await client.send_raw_command(
+        "car-1", "windows", {"command": "window", "open": False}, wait=False
+    )
+    await client.close()
+
+    assert result.command_id == "cmd-1"
+    assert result.result is None
 
 
 @pytest.mark.asyncio
@@ -2860,7 +3435,7 @@ async def test_app_signing_policy_canonical_strings_for_control_family():
     await client.control_windows("car-1", False)
     _verify_signature(
         captured["body"],
-        "open=false&openType=10&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
+        "open=false&rcToken=rc-1&seriralNo=SN123&vehicleId=car-1",
         public_key,
     )
 
@@ -2909,8 +3484,8 @@ async def test_pin_free_command_omits_cached_rc_token():
     _verify_signature(
         captured["body"],
         (
-            "enabled=true&runTime=30&seriralNo=SN123&targetTemp=220"
-            "&vehicleId=car-1&windMode=1"
+            "enabled=true&runTime=15&seriralNo=SN123&targetTemp=220"
+            "&vehicleId=car-1"
         ),
         public_key,
     )
@@ -2950,10 +3525,7 @@ async def test_legacy_signing_policy_keeps_previous_canonical_strings():
     await client.control_air_conditioner("car-1", True, 22.0)
     _verify_signature(
         captured["body"],
-        (
-            "enabled=true&runTime=30&seriralNo=SN123&targetTemp=220"
-            "&vehicleId=car-1&windMode=1"
-        ),
+        "enabled=true&runTime=15&seriralNo=SN123&targetTemp=220&vehicleId=car-1",
         public_key,
     )
 
@@ -3191,7 +3763,60 @@ async def test_plan_queries_return_the_raw_lists():
 
 
 @pytest.mark.asyncio
-async def test_heating_plan_family_signs_with_serial_type_2():
+async def test_get_battery_preheat_plan_parses_plan_type_zero():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [
+                    {"planId": "charge", "planType": 1, "isValid": 1},
+                    {
+                        "planId": "heat",
+                        "planType": 0,
+                        "isValid": "true",
+                        "endData": "20261103120000",
+                    },
+                ],
+            },
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    plan = await client.get_battery_preheat_plan("car-1")
+    await client.close()
+
+    assert plan is not None
+    assert plan.plan_id == "heat"
+    assert plan.plan_type == 0
+    assert plan.is_valid is True
+    assert plan.end_data == "20261103120000"
+    assert plan.raw["planId"] == "heat"
+
+
+@pytest.mark.asyncio
+async def test_get_battery_preheat_plan_returns_none_without_plan_zero():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"planId": "charge", "planType": 1}],
+            },
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    plan = await client.get_battery_preheat_plan("car-1")
+    await client.close()
+
+    assert plan is None
+
+
+@pytest.mark.asyncio
+async def test_heating_plan_family_signs_with_serial_type_5():
     private_pem, public_key = _login_keypair()
     captured: dict = {}
     client = _client(_command_handler(public_key, captured))
@@ -3224,7 +3849,7 @@ async def test_heating_plan_family_signs_with_serial_type_2():
     assert captured["body"]["enabled"] is True
     await client.close()
 
-    assert captured["serial_bodies"] == [{"type": "2"}] * 4
+    assert captured["serial_bodies"] == [{"type": "5"}] * 4
 
 
 @pytest.mark.asyncio
@@ -3470,6 +4095,7 @@ async def test_diagnostic_os_version_header_override():
     client = MazdaClient(
         country="ES",
         device_id="test-device-id",
+        client_profile="apk",
         os_version="9",
         httpx_client=httpx.AsyncClient(transport=transport),
     )
@@ -3519,15 +4145,15 @@ async def test_identity_header_set_on_every_request():
     await client.close()
 
     headers = captured["headers"]
-    assert headers["appid"] == "com.cma.mazda.eu"
-    assert headers["apptype"] == "Android"
-    assert headers["appversion"] == "V1.2.0"
+    assert headers["appid"] == "cma"
+    assert headers["apptype"] == "IOS"
+    assert headers["appversion"] == "V1.2.3"
     assert headers["deviceid"] == "test-device-id"
-    assert headers["devicetype"] == "samsung"
-    assert headers["selectcountry"] == "GB"
+    assert headers["devicetype"] == "iPhone"
+    assert "selectcountry" not in headers
     assert headers["language"] == "en_GB"
     assert headers["accept-language"] == "en_GB"
-    assert headers["x-os-version"] == "9"
+    assert "x-os-version" not in headers
     assert "X-VCS-Nonce" not in headers
     assert "X-VCS-Hu-Token" not in headers
     assert "X-Pkg-Id" not in headers
@@ -3642,7 +4268,14 @@ async def test_environment_selects_regional_gateways():
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = request.url
         captured["appid"] = request.headers.get("appid")
-        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"carId": "test-car-1", "vin": "TESTVIN123"}],
+            },
+        )
 
     transport = httpx.MockTransport(handler)
     client = MazdaClient(
@@ -3659,13 +4292,48 @@ async def test_environment_selects_regional_gateways():
 
     assert captured["url"].host == "cma-m-uat.iov.changanauto.com.de"
     assert captured["url"].path == "/cma-app-gw/cma-app-user/api/car/vehicles"
-    assert captured["appid"] == "com.cma.mazda.eu"
+    assert captured["appid"] == "cma"
+
+
+async def test_identification_profile_overrides_are_sent():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["appid"] = request.headers.get("appid")
+        captured["appversion"] = request.headers.get("appversion")
+        captured["user_agent"] = request.headers.get("user-agent")
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "0",
+                "data": [{"carId": "test-car-1", "vin": "TESTVIN123"}],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    client = MazdaClient(
+        country="ES",
+        device_id="test-device-id",
+        app_id="cma",
+        app_version="V1.2.3",
+        user_agent="overseas/1.2.3 (com.mazda.mazda6e; build:1; iOS 18.0.0) Alamofire/5.5.0",
+        httpx_client=httpx.AsyncClient(transport=transport),
+    )
+    client.access_token = "test_token_123"
+    await client.get_vehicles()
+    await client.close()
+
+    assert captured["appid"] == "cma"
+    assert captured["appversion"] == "V1.2.3"
+    assert captured["user_agent"].startswith("overseas/1.2.3")
 
 
 def test_supported_environments_use_the_mazda_app_id():
     from mazda.endpoints import MAZDA_ENVIRONMENTS
 
-    assert all(environment.app_id == "com.cma.mazda.eu" for environment in MAZDA_ENVIRONMENTS.values())
+    assert MAZDA_ENVIRONMENTS["prod_eu"].app_id == "com.cma.mazda.eu"
+    assert MAZDA_ENVIRONMENTS["asia"].app_id == "com.cma.mazda.sg"
 
 
 def test_unknown_environment_raises():
@@ -3676,7 +4344,7 @@ def test_unknown_environment_raises():
 def test_environment_labels_have_no_production_suffix():
     from mazda.endpoints import MAZDA_ENVIRONMENTS
 
-    assert sorted(MAZDA_ENVIRONMENTS) == ["preprod_eu", "prod_eu"]
+    assert sorted(MAZDA_ENVIRONMENTS) == ["asia", "preprod_eu", "prod_eu"]
     assert all("(" not in env.label for env in MAZDA_ENVIRONMENTS.values())
 
 
@@ -4074,6 +4742,28 @@ async def test_control_code_state_codes_map_to_command_auth(code):
 
 
 @pytest.mark.asyncio
+async def test_check_control_code_does_not_map_a_gateway_error_to_a_pin():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == MAZDA_GET_SECURITY_CODE_STATUS:
+            return httpx.Response(
+                200,
+                json={"success": True, "code": "0", "data": {"retryQuantity": 3}},
+            )
+        return httpx.Response(500, json={})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    try:
+        with pytest.raises(MazdaAPIError) as err:
+            await client.check_control_code("1234")
+    finally:
+        await client.close()
+
+    assert not isinstance(err.value, MazdaPinError)
+    assert err.value.status_code == 500
+
+
+@pytest.mark.asyncio
 async def test_get_vehicle_condition_uses_power_status_for_engine_on():
     payload = {
         "vehicleStatus": {"engineSts": 0, "powerStatus": 2},
@@ -4115,3 +4805,178 @@ async def test_get_vehicle_condition_maps_ac_gun_and_magnitude_current():
     assert condition.battery.ac_gun_connected is True
     assert condition.battery.ac_charge_current_a == 16.2
     assert condition.battery.charge_current_a == 16.2
+
+
+@pytest.mark.asyncio
+async def test_apk_profile_sends_the_apk_headers():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["headers"] = request.headers
+        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+
+    transport = httpx.MockTransport(handler)
+    client = MazdaClient(
+        country="ES",
+        device_id="test-device-id",
+        client_profile="apk",
+        httpx_client=httpx.AsyncClient(transport=transport),
+    )
+    client.access_token = "test_token_123"
+    await client.get_vehicles()
+    await client.close()
+
+    headers = captured["headers"]
+    assert headers["appid"] == "com.cma.mazda.eu"
+    assert headers["appversion"] == "V1.2.0"
+    assert headers["apptype"] == "Android"
+    assert headers["devicetype"] == "samsung"
+    assert headers["selectcountry"] == "ES"
+    assert headers["x-os-version"] == "9"
+
+
+def test_asia_environment_resolves_the_gateway():
+    client = MazdaClient(environment="asia")
+    assert client.base_url == "https://cma.iov.changanauto.sg"
+    assert client.ca_base_url == "https://ca-m.iov.changanauto.sg"
+
+
+@pytest.mark.asyncio
+async def test_charge_plan_selection_and_end_switch():
+    payload = {
+        "charge": {
+            "chargePlanList": [
+                {"planType": 0, "planId": "battery", "endData": "20261103120000"},
+                {
+                    "planType": 1,
+                    "planId": "charge",
+                    "startTime": "2200",
+                    "endTime": "0600",
+                    "endSwitch": 0,
+                    "isValid": 1,
+                },
+            ]
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.battery.charge_plan_id == "charge"
+    assert condition.battery.charge_schedule_start == "2200"
+    assert condition.battery.charge_schedule_end == "0600"
+    assert condition.battery.charge_schedule_end_switch == 0
+    assert condition.battery.charge_schedule_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_condition_exposes_human_readable_states():
+    payload = {
+        "vehicleStatus": {"status": 2, "powerStatus": 1},
+        "charge": {"chargeStatus": 3},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.vehicle_state_label == "parked"
+    assert condition.power_state_label == "accessory"
+    assert condition.charge_state_label == "ac_charging"
+
+
+@pytest.mark.asyncio
+async def test_reported_zero_doors_and_lamps_are_explicitly_false():
+    payload = {
+        "door": {"doors": [0, 0, 0, 0], "trunk": 0, "hood": 0},
+        "lamp": {"highBeam": 0, "lowBeam": 0},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.doors.driver_door_open is False
+    assert condition.doors.trunk_open is False
+    assert condition.doors.hood_open is False
+    assert condition.lamps.high_beam is False
+    assert condition.lamps.low_beam is False
+
+
+@pytest.mark.asyncio
+async def test_tire_status_wins_when_alarm_is_explicitly_zero():
+    payload = {
+        "tire": {
+            "leftFront": {"pressure": 240, "alarm": 0, "status": 1},
+            "rightFront": {"pressure": 240, "alarm": 0},
+            "leftBack": {"pressure": 240},
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.tires.front_left.alarm is True
+    assert condition.tires.front_right.alarm is False
+    assert condition.tires.rear_left.alarm is None
+
+
+@pytest.mark.asyncio
+async def test_rest_charge_enum_labels():
+    for code, label in ((0, "not_charging"), (4, "completed"), (6, "charging"), (7, "paused")):
+        def handler(request: httpx.Request, code=code) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": {"charge": {"chargeStatus": code}},
+                },
+            )
+
+        client = _client(handler)
+        client.access_token = "test_token_123"
+        condition = await client.get_vehicle_condition("car-1")
+        await client.close()
+        assert condition.charge_state_label == label
+
+
+@pytest.mark.asyncio
+async def test_rest_gun_flags_treat_one_as_connected():
+    payload = {
+        "charge": {
+            "chargeStatus": 6,
+            "acChargeGunConnectStatus": 1,
+            "dcChargeGunConnectStatus": 0,
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"success": True, "code": "0", "data": payload})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    condition = await client.get_vehicle_condition("car-1")
+    await client.close()
+
+    assert condition.battery.charger_connected is True
+    assert condition.battery.ac_gun_connected is True
+    assert condition.battery.dc_gun_connected is False

@@ -5,6 +5,7 @@ import base64
 from datetime import UTC, datetime
 import json
 import logging
+import math
 import secrets
 import ssl
 import time
@@ -31,6 +32,7 @@ from mazda.endpoints import (
     MAZDA_CONTROL_DOORS,
     MAZDA_CONTROL_FLASHING_HONKING,
     MAZDA_CONTROL_FOTA_PLAN,
+    MAZDA_CONTROL_PREFIX,
     MAZDA_CONTROL_RESULT,
     MAZDA_CONTROL_SEATS_HEAT,
     MAZDA_CONTROL_SEATS_WIND,
@@ -45,6 +47,7 @@ from mazda.endpoints import (
     MAZDA_DEPARTURE_VALIDITY,
     MAZDA_GET_FUNCTION_CONFIG,
     MAZDA_GET_MY_CARS,
+    MAZDA_GET_MY_CARS_FALLBACK,
     MAZDA_GET_SERIAL_NO,
     MAZDA_GET_SECURITY_CODE_STATUS,
     MAZDA_GET_VEHICLE_CONDITION,
@@ -60,6 +63,8 @@ from mazda.endpoints import (
     MAZDA_LOGOUT,
     MAZDA_REFRESH_TOKEN,
     MAZDA_SEND_EMAIL_CODE,
+    MAZDA_SEND_DEVICE_CODE,
+    MAZDA_VERIFY_DEVICE_CODE,
     REQUEST_ENCRYPTION_PUBLIC_KEY,
     get_mazda_environment,
 )
@@ -70,6 +75,7 @@ from mazda.exceptions import (
     MazdaCommandNotReady,
     MazdaConnectionError,
     MazdaError,
+    MazdaPinError,
     MazdaRateLimitError,
     parse_retry_after,
 )
@@ -77,11 +83,14 @@ from mazda.redact import redact_for_log, safe_headers
 from mazda.models import (
     AuthToken,
     BatteryCondition,
+    BatteryPreheatPlan,
     ClimateCondition,
     CommandResult,
+    CommandResultStatus,
     DoorsCondition,
     FuelCondition,
     LampsCondition,
+    RawCommandResult,
     SeatsCondition,
     SeatStatus,
     TiresCondition,
@@ -92,7 +101,6 @@ from mazda.models import (
     WindowsCondition,
 )
 from mazda.mqtt import (
-    CHARGE_STATE_NOT_CHARGING,
     CHARGE_TIME_SENTINEL,
     MQTT_CONNACK_REASONS,
     MQTT_DEFAULT_KEEPALIVE,
@@ -105,6 +113,7 @@ from mazda.mqtt import (
     build_publish_packet,
     build_subscribe_packet,
     charge_currents,
+    charge_gun_flags,
     clean_charge_current_magnitude,
     condition_request_payload,
     config_mqtt_identity,
@@ -123,11 +132,23 @@ from mazda.mqtt import (
 
 logger = logging.getLogger("mazda_sdk")
 
-MAZDA_APP_TYPE = "Android"
-MAZDA_APP_VERSION = "V1.2.0"
-MAZDA_DEVICE_TYPE = "samsung"
-MAZDA_OS_VERSION = "9"
-MAZDA_USER_AGENT = "okhttp/4.12.0"
+MAZDA_CLIENT_PROFILE = "reference"
+MAZDA_CLIENT_PROFILES = ("reference", "apk")
+MAZDA_APP_TYPE = "IOS"
+MAZDA_APP_VERSION = "V1.2.3"
+MAZDA_DEVICE_TYPE = "iPhone"
+MAZDA_OS_VERSION = "18.0.0"
+MAZDA_USER_AGENT = (
+    "overseas/1.2.3 (com.mazda.mazda6e; build:1; iOS 18.0.0) Alamofire/5.5.0"
+)
+MAZDA_REFERENCE_APP_ID = "cma"
+MAZDA_APK_APP_ID = "com.cma.mazda.eu"
+MAZDA_APK_APP_TYPE = "Android"
+MAZDA_APK_APP_VERSION = "V1.2.0"
+MAZDA_APK_DEVICE_TYPE = "samsung"
+MAZDA_APK_OS_VERSION = "9"
+MAZDA_APK_USER_AGENT = "okhttp/4.12.0"
+DEFAULT_DEVICE_NAME = "Mazda SDK"
 DEFAULT_COUNTRY = "GB"
 DEFAULT_LANGUAGE = "en_US"
 
@@ -214,6 +235,17 @@ def _as_int(value: Any) -> Optional[int]:
         return None
 
 
+def _as_bool(value: Any) -> bool:
+    """Return a tolerant boolean for gateway flags."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return False
+
+
 def _as_float(value: Any) -> Optional[float]:
     try:
         return float(value)
@@ -253,6 +285,35 @@ def _fuel_range_km(fuel: dict[str, Any]) -> Optional[int]:
     return None
 
 
+VEHICLE_STATE_LABELS = {1: "driving", 2: "parked"}
+POWER_STATE_LABELS = {0: "off", 1: "accessory", 2: "on"}
+CHARGE_STATE_LABELS = {
+    0: "not_charging",
+    1: "ac_connected",
+    2: "dc_connected",
+    3: "ac_charging",
+    4: "dc_charging",
+    5: "charge_stopped",
+}
+# The REST Mazda app observed by the live reference reports a different charge
+# enum (0/4/6/7). Keep the CMA states as a fallback so both payload families
+# expose a label.
+CHARGE_REST_STATE_LABELS = {
+    0: "not_charging",
+    4: "completed",
+    6: "charging",
+    7: "paused",
+}
+
+
+def _flag(value: Any) -> Optional[bool]:
+    """Interpret a 0/1 telemetry flag; an absent value stays unknown."""
+    if value is None or isinstance(value, bool):
+        return value
+    parsed = _as_int(value)
+    return None if parsed is None else parsed != 0
+
+
 def _charge_plan_enabled(charge_plan: dict[str, Any]) -> bool:
     """Return whether the charge schedule of a plan entry is enabled.
 
@@ -265,26 +326,6 @@ def _charge_plan_enabled(charge_plan: dict[str, Any]) -> bool:
     if valid is not None:
         return bool(_as_int(valid))
     return charge_plan.get("startSwitch") == 1 and charge_plan.get("endSwitch") == 1
-
-
-def _is_charge_connection(value: Any) -> bool:
-    """Return whether a charge connection state means a connected gun.
-
-    The app reports ``0`` and ``1`` for "not connected" and higher values for
-    the connected states (a charging AC gun reports ``3``); an absent value is
-    not connected. Normalized MQTT payloads carry booleans, which are trusted
-    directly. Verified on a parked car reporting ``0`` with nothing plugged in.
-    """
-    if isinstance(value, bool):
-        return value
-    return _as_int(value) not in (None, 0, 1)
-
-
-def _gun_connected(value: Any) -> Optional[bool]:
-    """Return the tri-state gun flag, keeping an absent value unknown."""
-    if value is None:
-        return None
-    return _is_charge_connection(value)
 
 
 def _to_millis(value: Any) -> Optional[int]:
@@ -319,10 +360,10 @@ class MazdaClient:
         self,
         country: str = DEFAULT_COUNTRY,
         language: str = DEFAULT_LANGUAGE,
-        app_version: str = MAZDA_APP_VERSION,
-        app_type: str = MAZDA_APP_TYPE,
-        device_type: str = MAZDA_DEVICE_TYPE,
-        os_version: str = MAZDA_OS_VERSION,
+        app_version: Optional[str] = None,
+        app_type: Optional[str] = None,
+        device_type: Optional[str] = None,
+        os_version: Optional[str] = None,
         tsp_token_source: str = "access",
         environment: str = DEFAULT_MAZDA_ENVIRONMENT,
         mqtt_config_fallback: bool = True,
@@ -343,22 +384,47 @@ class MazdaClient:
         enable_api_logging: bool = False,
         signing_policy: str = SIGNING_POLICY_APP,
         httpx_client: Optional[httpx.AsyncClient] = None,
+        device_name: str = DEFAULT_DEVICE_NAME,
+        device_model: Optional[str] = None,
+        app_id: Optional[str] = None,
+        user_agent: Optional[str] = None,
+        client_profile: str = MAZDA_CLIENT_PROFILE,
     ):
+        if client_profile not in MAZDA_CLIENT_PROFILES:
+            supported = ", ".join(MAZDA_CLIENT_PROFILES)
+            raise ValueError(
+                f"Unknown client profile {client_profile!r}; supported: {supported}."
+            )
         if signing_policy not in SIGNING_POLICIES:
             supported = ", ".join(SIGNING_POLICIES)
             raise ValueError(
                 f"Unknown signing policy {signing_policy!r}; supported: {supported}."
             )
         environment_config = get_mazda_environment(environment)
+        self.client_profile = client_profile
+        reference = client_profile == "reference"
         self.country = country
         self.language = language
-        self.app_version = app_version
-        self.app_type = app_type
-        self.device_type = device_type
-        self.os_version = os_version
+        self.app_version = app_version or (
+            MAZDA_APP_VERSION if reference else MAZDA_APK_APP_VERSION
+        )
+        self.app_type = app_type or (
+            MAZDA_APP_TYPE if reference else MAZDA_APK_APP_TYPE
+        )
+        self.device_type = device_type or (
+            MAZDA_DEVICE_TYPE if reference else MAZDA_APK_DEVICE_TYPE
+        )
+        self.os_version = os_version or (
+            MAZDA_OS_VERSION if reference else MAZDA_APK_OS_VERSION
+        )
+        self.user_agent = user_agent or (
+            MAZDA_USER_AGENT if reference else MAZDA_APK_USER_AGENT
+        )
         self.tsp_token_source = tsp_token_source
         self.environment = environment_config.id
-        self.app_id = environment_config.app_id
+        self.app_id = app_id or (
+            MAZDA_REFERENCE_APP_ID if reference else environment_config.app_id
+        )
         self._gateway_prefix = environment_config.gateway_prefix
         self.mqtt_config_fallback = mqtt_config_fallback
         self.mqtt_config_ttl = mqtt_config_ttl
@@ -373,6 +439,8 @@ class MazdaClient:
         self.mqtt_tls_insecure = mqtt_tls_insecure
         self.mqtt_connection_factory = mqtt_connection_factory
         self.device_id = device_id or secrets.token_hex(16)
+        self.device_name = device_name
+        self.device_model = device_model or device_name
         self.base_url = (base_url or environment_config.base_url).rstrip("/")
         self.ca_base_url = (ca_base_url or environment_config.ca_base_url).rstrip("/")
         self.timeout = timeout
@@ -387,6 +455,7 @@ class MazdaClient:
         self.cac_user_id: Optional[str] = None
         self.control_pin: Optional[str] = None
         self.rc_token: Optional[str] = None
+        self.email_verify = False
         self.public_key: Optional[str] = public_key
         self.private_key_pem: Optional[str] = private_key_pem
         self._external_client = httpx_client is not None
@@ -486,12 +555,13 @@ class MazdaClient:
             "apptype": self.app_type,
             "devicetype": self.device_type,
             "deviceid": self.device_id,
-            "selectcountry": self.country,
-            "x-os-version": self.os_version,
             "accept-language": self.language,
             "content-type": "application/json; charset=UTF-8",
-            "user-agent": MAZDA_USER_AGENT,
+            "user-agent": self.user_agent,
         }
+        if self.client_profile == "apk":
+            headers["selectcountry"] = self.country
+            headers["x-os-version"] = self.os_version
         if self.access_token:
             headers["authorization"] = self._authorization_value()
             tsp_value = {
@@ -658,6 +728,7 @@ class MazdaClient:
         self.user_id = data.get("userId")
         self.ca_user_id = data.get("caUserId")
         self.cac_user_id = data.get("cacUserId")
+        self.email_verify = _as_bool(data.get("emailVerify"))
         self._log_session_fields()
 
         return AuthToken(
@@ -667,6 +738,7 @@ class MazdaClient:
             ca_user_id=self.ca_user_id,
             cac_user_id=self.cac_user_id,
             user_id=self.user_id,
+            email_verify=self.email_verify,
         )
 
     def _log_session_fields(self) -> None:
@@ -695,6 +767,7 @@ class MazdaClient:
             ca_user_id=self.ca_user_id,
             cac_user_id=self.cac_user_id,
             user_id=self.user_id,
+            email_verify=self.email_verify,
         )
 
     def _refresh_is_throttled(self) -> bool:
@@ -744,29 +817,66 @@ class MazdaClient:
         password: str,
         sales_country: Optional[str] = None,
         pub_key: Optional[str] = None,
-        use_v2: bool = False,
+        use_v2: bool = True,
     ) -> AuthToken:
-        """Login with an email and password and return the account tokens.
+        """Log in with an email and password and return the account tokens.
 
-        The route is recovered from ``LoginApi.emailLoginByPwd``; the app method
-        body is VMP-extracted, so the request field names are modeled on the
-        sibling verification-code flow. The email and password are RSA-encrypted
-        with the app public key. ``use_v2`` targets the ``/v2`` route.
+        The v2 route is the default: it sends the app ``loginTime`` field and
+        omits ``salesCountry``, matching the live-tested app flow. ``use_v2``
+        can be turned off for the v1 fallback, which keeps ``salesCountry`` and
+        has no ``loginTime``. The email and password are RSA-encrypted with the
+        app public key in both variants.
         """
+        body: dict[str, Any] = {
+            "email": self.encrypt_request_value(email),
+            "password": self.encrypt_request_value(password),
+            "pubKey": self._ensure_pub_key(pub_key),
+        }
+        if use_v2:
+            body["loginTime"] = str(int(time.time()))
+        else:
+            body["salesCountry"] = sales_country or self.country
         data = await self._request(
-            (
-                MAZDA_LOGIN_BY_EMAIL_PASSWORD_V2
-                if use_v2
-                else MAZDA_LOGIN_BY_EMAIL_PASSWORD
-            ),
-            json_data={
-                "salesCountry": sales_country or self.country,
-                "email": self.encrypt_request_value(email),
-                "password": self.encrypt_request_value(password),
-                "pubKey": self._ensure_pub_key(pub_key),
-            },
+            MAZDA_LOGIN_BY_EMAIL_PASSWORD_V2 if use_v2 else MAZDA_LOGIN_BY_EMAIL_PASSWORD,
+            json_data=body,
         )
         return self._store_tokens(data)
+
+    async def request_device_code(self, email: str) -> None:
+        """Ask the backend to email the code for an unknown device.
+
+        The login response carries ``emailVerify: true`` when the gateway does
+        not trust this ``deviceid`` yet. The app then sends this code request
+        and confirms the received code with ``verify_device_code``.
+        """
+        await self._request(
+            MAZDA_SEND_DEVICE_CODE,
+            json_data={
+                "email": self.encrypt_request_value(email),
+                "deviceName": self.device_name,
+                "loginTime": str(int(time.time())),
+                "type": "1",
+            },
+        )
+
+    async def verify_device_code(
+        self, email: str, code: str, device_model: Optional[str] = None
+    ) -> None:
+        """Confirm the new-device email code and clear the pending state."""
+        result = await self._request(
+            MAZDA_VERIFY_DEVICE_CODE,
+            json_data={
+                "authCode": code.strip(),
+                "email": self.encrypt_request_value(email),
+                "deviceName": self.device_name,
+                "deviceModel": device_model or self.device_model,
+                "lastLoginTime": str(int(time.time())),
+                "type": "3",
+            },
+        )
+        if not _as_bool(result):
+            raise MazdaAPIError("Device verification code was not accepted.")
+        self.email_verify = False
 
     async def logout(self) -> None:
         """Terminate the session (experiment E14, unverified response).
@@ -897,17 +1007,32 @@ class MazdaClient:
             self._refresh_attempt_sequence += 1
             return token
 
-    async def get_vehicles(self) -> list[Vehicle]:
-        """Fetch the account vehicles from the Mazda gateway."""
-        data = await self._request(MAZDA_GET_MY_CARS, auth_required=True)
-        items = data if isinstance(data, list) else (data or {}).get("list", [])
+    @staticmethod
+    def _parse_vehicle_items(items: Any) -> list[Vehicle]:
+        """Map the vehicle-list payload to typed vehicles.
 
+        Rows without a VIN are kept with an empty VIN (the model allows it), so
+        a car-id-only payload is not silently dropped; a row with neither a car
+        id nor a VIN is unusable and is skipped.
+        """
+        rows = items if isinstance(items, list) else (items or {}).get("list", [])
         vehicles = []
-        for item in items:
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            car_id = (
+                item.get("carId")
+                or item.get("car_id")
+                or item.get("vehicleId")
+                or item.get("vehicle_id")
+            )
+            vin = item.get("vin") or ""
+            if not car_id and not vin:
+                continue
             vehicles.append(
                 Vehicle(
-                    car_id=str(item.get("carId") or item.get("car_id") or ""),
-                    vin=item.get("vin") or "",
+                    car_id=str(car_id or ""),
+                    vin=vin,
                     series_name=item.get("seriesName") or item.get("series_name") or "Mazda",
                     series_code=item.get("seriesCode") or item.get("series_code"),
                     model_name=item.get("modelName") or item.get("model_name"),
@@ -925,6 +1050,35 @@ class MazdaClient:
                 )
             )
         return vehicles
+
+    async def _vehicle_list(self, path: str) -> list[Vehicle]:
+        """Fetch and parse one vehicle-list route."""
+        data = await self._request(path, auth_required=True)
+        return self._parse_vehicle_items(data)
+
+    async def get_vehicles(self) -> list[Vehicle]:
+        """Fetch the account vehicles from the Mazda gateway.
+
+        The gateway exposes two sibling list routes and some accounts only
+        answer on one of them, so the fallback is tried when the primary route
+        returns no usable vehicle. A business error on the primary route is
+        logged and treated as empty; rate limits and session failures still
+        propagate.
+        """
+        try:
+            vehicles = await self._vehicle_list(MAZDA_GET_MY_CARS)
+        except MazdaRateLimitError:
+            raise
+        except MazdaAPIError as err:
+            logger.debug("Primary vehicle list route failed: %s", err)
+            vehicles = []
+
+        if vehicles:
+            return vehicles
+
+        # The fallback is also the last chance: a business error here propagates,
+        # so a gateway failure is not reported as an empty account.
+        return await self._vehicle_list(MAZDA_GET_MY_CARS_FALLBACK)
 
     async def get_vehicle_capabilities(
         self, vehicle_id: str, vin: Optional[str] = None
@@ -1007,6 +1161,21 @@ class MazdaClient:
         )
         return data if isinstance(data, list) else []
 
+    async def get_battery_preheat_plan(
+        self, vehicle_id: str
+    ) -> Optional[BatteryPreheatPlan]:
+        """Fetch the car's own battery preheating plan (planType 0)."""
+        plans = await self.get_heating_plans(vehicle_id)
+        plan = next(
+            (
+                entry
+                for entry in plans
+                if isinstance(entry, dict) and _as_int(entry.get("planType")) == 0
+            ),
+            None,
+        )
+        return BatteryPreheatPlan.from_payload(plan) if plan else None
+
     async def get_vehicle_condition(
         self, vehicle_id: str, vin: Optional[str] = None
     ) -> VehicleCondition:
@@ -1032,10 +1201,15 @@ class MazdaClient:
         if not isinstance(raw, dict):
             raw = {}
 
-        return self.parse_condition(raw, vehicle_id, vin=vin)
+        return self.parse_condition(raw, vehicle_id, vin=vin, source="rest")
 
     def parse_condition(
-        self, raw: dict[str, Any], vehicle_id: str, vin: Optional[str] = None
+        self,
+        raw: dict[str, Any],
+        vehicle_id: str,
+        vin: Optional[str] = None,
+        *,
+        source: str = "rest",
     ) -> VehicleCondition:
         """Map a raw condition payload into the shared vehicle model."""
         status = raw.get("vehicleStatus") or {}
@@ -1047,7 +1221,16 @@ class MazdaClient:
         seat = raw.get("seat") or {}
         window = raw.get("window") or {}
         lamp = raw.get("lamp") or {}
-        charge_plan = _path_value(charge, ("chargePlanList", 0)) or {}
+        charge_plans = charge.get("chargePlanList") or []
+        charge_plan = next(
+            (
+                plan
+                for plan in charge_plans
+                if isinstance(plan, dict)
+                and _as_int(plan.get("planType", 1)) != 0
+            ),
+            {},
+        )
 
         def _tenths(value: Any) -> Optional[float]:
             parsed = _as_float(value)
@@ -1059,21 +1242,46 @@ class MazdaClient:
 
         charge_status = charge.get("chargeStatus")
         parsed_status = _as_int(charge_status)
-        con_status = charge.get("chargeConStatus")
-        if parsed_status == CHARGE_STATE_NOT_CHARGING:
-            charger_connected = False
-        elif parsed_status in (1, 2, 3, 4, 5):
-            charger_connected = True
-        elif isinstance(con_status, bool):
-            charger_connected = con_status
+        if source == "rest":
+            if parsed_status == 0:
+                charger_connected = False
+                ac_gun_connected = False
+                dc_gun_connected = False
+            elif parsed_status in (1, 3):
+                charger_connected = True
+                ac_gun_connected = True
+                dc_gun_connected = False
+            elif parsed_status == 2:
+                charger_connected = True
+                ac_gun_connected = False
+                dc_gun_connected = True
+            else:
+                charger_connected = (
+                    True
+                    if parsed_status in (4, 5, 6, 7)
+                    else _flag(charge.get("chargeConStatus"))
+                )
+                ac_gun_connected = _flag(
+                    charge.get("acChargeGunConnectStatus")
+                )
+                dc_gun_connected = _flag(
+                    charge.get("dcChargeGunConnectStatus")
+                )
         else:
-            charger_connected = _is_charge_connection(con_status)
+            (
+                charger_connected,
+                ac_gun_connected,
+                dc_gun_connected,
+            ) = charge_gun_flags(
+                parsed_status,
+                ac_gun_value=charge.get("acChargeGunConnectStatus"),
+                dc_gun_value=charge.get("dcChargeGunConnectStatus"),
+            )
 
         doors = door.get("doors") or []
 
-        def door_open(index: int) -> bool:
-            value = _path_value(doors, (index,))
-            return value not in (None, 0)
+        def door_open(index: int) -> Optional[bool]:
+            return _flag(_path_value(doors, (index,)))
 
         driver_lock = door.get("driverLock")
         passenger_lock = door.get("passengerLock")
@@ -1082,7 +1290,7 @@ class MazdaClient:
         elif passenger_lock is not None:
             locked = passenger_lock == 0
         else:
-            locked = True
+            locked = None
 
         target_temp = _as_float(hvac.get("remoteTemp"))
 
@@ -1105,12 +1313,8 @@ class MazdaClient:
             remaining_range_km=_as_int(status.get("drvMileage")),
             charging_status=str(charge_status) if charge_status is not None else None,
             charger_connected=charger_connected,
-            dc_gun_connected=_is_charge_connection(
-                charge.get("dcChargeGunConnectStatus")
-            ),
-            ac_gun_connected=_gun_connected(
-                charge.get("acChargeGunConnectStatus")
-            ),
+            dc_gun_connected=dc_gun_connected,
+            ac_gun_connected=ac_gun_connected,
             charge_current_a=active_current,
             ac_charge_current_a=ac_current,
             dc_charge_current_a=dc_current,
@@ -1139,6 +1343,7 @@ class MazdaClient:
                 if charge_plan.get("timeZone") is not None
                 else None
             ),
+            charge_schedule_end_switch=_as_int(charge_plan.get("endSwitch")),
         )
 
         fuel_condition = FuelCondition(
@@ -1159,21 +1364,20 @@ class MazdaClient:
             passenger_door_open=door_open(1),
             rear_left_door_open=door_open(2),
             rear_right_door_open=door_open(3),
-            trunk_open=door.get("trunk") not in (None, 0),
-            hood_open=door.get("hood") not in (None, 0),
+            trunk_open=_flag(door.get("trunk")),
+            hood_open=_flag(door.get("hood")),
         )
 
         window_list = window.get("windows") or []
 
-        def window_open(index: int) -> bool:
-            value = _path_value(window_list, (index,))
-            return value not in (None, 0)
+        def window_open(index: int) -> Optional[bool]:
+            return _flag(_path_value(window_list, (index,)))
 
         windows_condition = WindowsCondition(
-            front_left_open=window_open(0),
-            front_right_open=window_open(1),
-            rear_left_open=window_open(2),
-            rear_right_open=window_open(3),
+            rear_left_open=window_open(0),
+            rear_right_open=window_open(1),
+            front_left_open=window_open(2),
+            front_right_open=window_open(3),
         )
 
         def seat_status(position: str) -> SeatStatus:
@@ -1197,11 +1401,18 @@ class MazdaClient:
             data = tire.get(position) or {}
             pressure = _as_float(data.get("pressure"))
             status_value = data.get("status")
+            alarm = _flag(data.get("alarm"))
+            status_alarm = _flag(status_value)
+            if alarm is True or status_alarm is True:
+                alarm = True
+            elif alarm is False or status_alarm is False:
+                alarm = False
+            else:
+                alarm = None
             return TireStatus(
                 pressure_bar=round(pressure / 100, 2) if pressure is not None else None,
                 temperature_c=_as_float(data.get("temperature")),
-                alarm=bool(data.get("alarm"))
-                or status_value not in (None, 0, "0"),
+                alarm=alarm,
             )
 
         tires_condition = TiresCondition(
@@ -1241,13 +1452,13 @@ class MazdaClient:
         )
 
         lamps = LampsCondition(
-            high_beam=lamp.get("highBeam") not in (None, 0),
-            low_beam=lamp.get("lowBeam") not in (None, 0),
-            position_lamp=lamp.get("positionLamp") not in (None, 0),
-            front_fog=lamp.get("frontFoglamp") not in (None, 0),
-            rear_fog=lamp.get("rearFoglamp") not in (None, 0),
-            left_turn=lamp.get("leftTurn") not in (None, 0),
-            right_turn=lamp.get("rightTurn") not in (None, 0),
+            high_beam=_flag(lamp.get("highBeam")),
+            low_beam=_flag(lamp.get("lowBeam")),
+            position_lamp=_flag(lamp.get("positionLamp")),
+            front_fog=_flag(lamp.get("frontFoglamp")),
+            rear_fog=_flag(lamp.get("rearFoglamp")),
+            left_turn=_flag(lamp.get("leftTurn")),
+            right_turn=_flag(lamp.get("rightTurn")),
         )
 
         last_updated = _to_millis(
@@ -1256,6 +1467,7 @@ class MazdaClient:
             else status.get("lastUpdatedAt")
         )
         power_status = _as_int(status.get("powerStatus"))
+        vehicle_status = _as_int(status.get("status"))
         engine_on = (
             power_status not in (None, 0)
             if power_status is not None
@@ -1276,7 +1488,15 @@ class MazdaClient:
             ),
             epb_status=_as_int(status.get("epbSts")),
             power_status=power_status,
-            vehicle_status=_as_int(status.get("status")),
+            vehicle_status=vehicle_status,
+            vehicle_state_label=VEHICLE_STATE_LABELS.get(vehicle_status),
+            power_state_label=POWER_STATE_LABELS.get(power_status),
+            charge_state_label=(
+                CHARGE_REST_STATE_LABELS.get(parsed_status)
+                or CHARGE_STATE_LABELS.get(parsed_status)
+            )
+            if source == "rest"
+            else CHARGE_STATE_LABELS.get(parsed_status),
             engine_on=engine_on,
             connected=(
                 status.get("connectStatus") == 1
@@ -1404,7 +1624,7 @@ class MazdaClient:
         if not params:
             raise MazdaAPIError("MQTT telemetry did not return vehicle condition.")
         condition = self.parse_condition(
-            normalize_mqtt_params(params), vehicle_id, vin=vin
+            normalize_mqtt_params(params), vehicle_id, vin=vin, source="mqtt"
         )
         condition.mqtt_raw_data = params
         return condition
@@ -1753,11 +1973,23 @@ class MazdaClient:
                 "No control-code attempts left; wait for the lockout to expire or "
                 "reset the PIN in the Mazda app."
             )
-        data = await self._request(
-            MAZDA_CHECK_CONTROL_CODE,
-            json_data={"safeCode": self.encrypt_request_value(control_pin)},
-            auth_required=True,
-        )
+        try:
+            data = await self._request(
+                MAZDA_CHECK_CONTROL_CODE,
+                json_data={"safeCode": self.encrypt_request_value(control_pin)},
+                auth_required=True,
+            )
+        except MazdaRateLimitError:
+            raise
+        except MazdaAPIError as err:
+            if err.code is None or (err.status_code is not None and err.status_code >= 500):
+                # A gateway outage or a malformed response is not a wrong PIN.
+                raise
+            attempts_left = remaining - 1 if remaining is not None else None
+            raise MazdaPinError(
+                f"Control PIN rejected ({err.code})",
+                attempts_left=attempts_left,
+            ) from err
         if not isinstance(data, dict) or not data.get("rcToken"):
             raise MazdaCommandAuthError("Control-code check did not return an rcToken.")
         self.rc_token = str(data["rcToken"])
@@ -1771,6 +2003,7 @@ class MazdaClient:
         serial_type: str = "1",
         require_rc_token: bool = False,
         sign_omit_keys: Optional[set[str]] = None,
+        pin: Optional[str] = None,
     ) -> str:
         if not self.private_key_pem:
             raise MazdaCommandNotReady(
@@ -1778,7 +2011,12 @@ class MazdaClient:
             )
         reused_rc_token = False
         if require_rc_token:
-            if self.rc_token:
+            if pin:
+                # A per-call PIN must not reuse a token obtained with another
+                # PIN or from the stored PIN.
+                self.rc_token = None
+                await self.check_control_code(pin)
+            elif self.rc_token:
                 reused_rc_token = True
             elif self.control_pin:
                 await self.check_control_code(self.control_pin)
@@ -1828,20 +2066,27 @@ class MazdaClient:
         vehicle_id: str,
         enabled: bool,
         target_temp_c: float,
-        run_time: int = 30,
-        wind_mode: int = 1,
+        run_time: int = 15,
+        wind_mode: Optional[int] = None,
     ) -> str:
-        """Turn the cabin air conditioner on or off and set its target temperature."""
+        """Turn the cabin air conditioner on or off and set its target temperature.
+
+        The defaults match the live-tested community profile: 15 minutes and no
+        ``windMode`` field. Pass ``run_time=30, wind_mode=1`` to send the
+        APK-derived shape instead.
+        """
+        payload: dict[str, Any] = {
+            "command": "air",
+            "enabled": enabled,
+            "runTime": run_time,
+            "targetTemp": int(round(target_temp_c * 10)),
+        }
+        if wind_mode is not None:
+            payload["windMode"] = wind_mode
         return await self._signed_command(
             path=MAZDA_CONTROL_AIR_CONDITIONER,
             vehicle_id=vehicle_id,
-            payload={
-                "command": "air",
-                "enabled": enabled,
-                "runTime": run_time,
-                "targetTemp": int(round(target_temp_c * 10)),
-                "windMode": wind_mode,
-            },
+            payload=payload,
             sign_omit_keys={"command", "rcToken"},
         )
 
@@ -1854,11 +2099,15 @@ class MazdaClient:
             sign_omit_keys={"command", "rcToken"},
         )
 
-    async def control_doors(self, vehicle_id: str, open_value: bool) -> str:
+    async def control_doors(
+        self, vehicle_id: str, open_value: bool, pin: Optional[str] = None
+    ) -> str:
         """Lock (`open_value=False`) or unlock (`open_value=True`) the vehicle.
 
-        The app base request class always carries ``command``, set to ``lock``
-        for this endpoint; it stays outside the canonical signature.
+        ``pin`` overrides the stored control PIN for this command and forces a
+        fresh rcToken exchange, so a Home Assistant lock can ask for the code on
+        demand. The app base request class always carries ``command``, set to
+        ``lock`` for this endpoint; it stays outside the canonical signature.
         """
         return await self._signed_command(
             path=MAZDA_CONTROL_DOORS,
@@ -1866,16 +2115,25 @@ class MazdaClient:
             payload={"command": "lock", "open": open_value},
             require_rc_token=True,
             sign_omit_keys={"command"},
+            pin=pin,
         )
 
     async def control_windows(
-        self, vehicle_id: str, open_value: bool, open_type: int = 10
+        self, vehicle_id: str, open_value: bool, open_type: Optional[int] = None
     ) -> str:
-        """Open or close all windows."""
+        """Open or close all windows.
+
+        ``openType`` is omitted by default: the live-tested Mazda 6e rejects
+        opening with ``openType: 10`` ("The Controller Is Not Responding"), so
+        it is kept only as an explicit A/B override.
+        """
+        payload: dict[str, Any] = {"command": "window", "open": open_value}
+        if open_type is not None:
+            payload["openType"] = open_type
         return await self._signed_command(
             path=MAZDA_CONTROL_WINDOWS,
             vehicle_id=vehicle_id,
-            payload={"command": "window", "open": open_value, "openType": open_type},
+            payload=payload,
             require_rc_token=True,
             sign_omit_keys={"command"},
         )
@@ -2254,14 +2512,14 @@ class MazdaClient:
         vehicle_id: str,
         end_data: str,
         plan_type: int = 1,
-        serial_type: str = "2",
+        serial_type: str = "5",
         require_rc_token: bool = False,
     ) -> str:
         """Add a battery heating plan (optional command).
 
         ``endData`` and ``planType`` mirror the app's ``AddheatingPlan`` payload.
-        The serial type defaults to the charge family (``"2"``); the app caller
-        is VMP-extracted, so it stays parameterised until a live check confirms it.
+        The serial type defaults to the heating family (``"5"``), matching the
+        community live report; it stays parameterised for A/B validation.
         """
         return await self._signed_command(
             path=MAZDA_HEATING_PLAN_ADD,
@@ -2282,7 +2540,7 @@ class MazdaClient:
         plan_id: str,
         end_data: str,
         plan_type: int = 1,
-        serial_type: str = "2",
+        serial_type: str = "5",
         require_rc_token: bool = False,
     ) -> str:
         """Update a battery heating plan (optional command)."""
@@ -2304,7 +2562,7 @@ class MazdaClient:
         self,
         vehicle_id: str,
         plan_id: str,
-        serial_type: str = "2",
+        serial_type: str = "5",
         require_rc_token: bool = False,
     ) -> str:
         """Remove a battery heating plan (optional command)."""
@@ -2325,7 +2583,7 @@ class MazdaClient:
         vehicle_id: str,
         plan_id: str,
         enabled: bool,
-        serial_type: str = "2",
+        serial_type: str = "5",
         require_rc_token: bool = False,
     ) -> str:
         """Enable or disable a battery heating plan (optional command)."""
@@ -2363,6 +2621,59 @@ class MazdaClient:
             require_rc_token=require_rc_token,
             sign_omit_keys={"command", "rcToken"},
         )
+
+    async def send_raw_command(
+        self,
+        vehicle_id: str,
+        control: str,
+        params: Optional[dict[str, Any]] = None,
+        *,
+        needs_pin: bool = True,
+        wait: bool = True,
+        timeout: float = 30.0,
+        interval: float = 1.0,
+    ) -> RawCommandResult:
+        """Send an arbitrary signed command in the ``control/*`` family.
+
+        This is the diagnostics path used to probe the app's parameters during
+        live verification, not a normal control API. The control name is
+        validated so it cannot escape the control family, and the request uses
+        the same PIN, serial and signing flow as the typed commands.
+        """
+        if (
+            not math.isfinite(timeout)
+            or not math.isfinite(interval)
+            or timeout <= 0
+            or interval <= 0
+        ):
+            raise ValueError("timeout and interval must be positive finite values")
+
+        control = control.strip("/")
+        if not control or any(
+            not part.isascii()
+            or not part.replace("-", "").replace("_", "").isalnum()
+            for part in control.split("/")
+        ):
+            raise ValueError(f"Invalid control endpoint: {control!r}")
+
+        command_id = await self._signed_command(
+            f"{MAZDA_CONTROL_PREFIX}/{control}",
+            vehicle_id,
+            dict(params or {}),
+            require_rc_token=needs_pin,
+            sign_omit_keys={"command"},
+        )
+        if not wait:
+            return RawCommandResult(command_id=command_id)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            result = await self.control_result_status(vehicle_id, command_id)
+            if result.status != CommandResultStatus.PENDING:
+                return RawCommandResult(command_id=command_id, result=result)
+            if time.monotonic() >= deadline:
+                raise MazdaAPIError(f"Command {command_id} did not confirm in time")
+            await asyncio.sleep(interval)
 
     async def control_result(self, vehicle_id: str, command_id: str) -> dict[str, Any]:
         """Fetch the raw status payload of a signed command."""

@@ -156,7 +156,7 @@ of the shared Changan app code, ported into `mazda/mqtt.py`; the tables in
 | `trunk` | `door.trunk` | `doors.trunk_open` |
 | `hood`, `hoodStatus` | `door.hood` | `doors.hood_open` |
 | `driverDoorLock`, `passengerDoorLock` | `door.driverLock`, `door.passengerLock` | `doors.locked`, `doors.driver_locked`, `doors.passenger_locked` |
-| `diverWindow` (app typo), `passengerWindow`, `leftRearWindow`, `rightRearWindow` | `window.windows[0..3]` | `windows.*_open` |
+| `leftRearWindow`, `rightRearWindow`, `diverWindow` (app typo), `passengerWindow` | `window.windows = [rear_left, rear_right, front_left, front_right]` | `windows.*_open` |
 | `highBeam`, `lowBeam`, `positionLamp`, `frontFoglamp`, `rearFoglamp`, `turnLndicatorLeft` (app typo), `turnLndicatorRight` | `lamp.*` | `lamps.*` |
 | `lfTyrePressure`, `rfTyrePressure`, `lrTyrePressure`, `rrTyrePressure` | `tire.*.pressure` (kPa) | `tires.*.pressure_bar` (kPa / 100) |
 | `leftFrontTireTemperature`, `rightFrontTireTemperature`, `leftRearTireTemperature`, `rightRearTireTemperature` | `tire.*.temperature` | `tires.*.temperature_c` |
@@ -187,18 +187,17 @@ Notes:
 
 ## 6. Unknown and absent values
 
-- An absent parameter becomes `None` in the normalized payload; the shared parser then
-  materializes it as the model default. `climate.power_on` and `connected` stay `None` ("not
-  reported") only when their normalized input is absent; the web of booleans defaults to
-  `False` and the numeric fields to `None` or `0`.
+- An absent parameter becomes `None` in the normalized payload; the shared parser keeps absent
+  door, window, lamp, lock, charger and tire-alarm flags as `None` ("not reported"). Numeric
+  fields stay `None` when absent and a reported zero remains an explicit false or zero.
 - `connectStatus` is forced to `1` by the mapping, so every MQTT snapshot reports
   `connected = True`.
 - `chargDeltMins = 8191` means "no remaining-time estimate" and becomes `None`, never a number.
 - This port applies no sleep-sentinel or range rule to the seat levels: the raw heating gear
   (0-6) is halved to the app's 0-3 scale and ventilation is passed through as reported, with
-  absent values becoming `0` after the parse. Out-of-range values are treated literally; whether
-  a sleeping module reports a sentinel on this platform is pending live validation. Callers that
-  keep state should retain the last plausible level when a report degrades.
+  absent or out-of-range values exposed as unknown. Whether a sleeping module reports a sentinel
+  on this platform is pending live validation. Callers that keep state should retain the last
+  plausible level when a report degrades.
 - The exact sleep behaviour of the Mazda modules over MQTT is unverified; the whole path is
   pending live validation.
 

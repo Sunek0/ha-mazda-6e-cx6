@@ -23,18 +23,23 @@ from mazda.exceptions import (
     MazdaCommandAuthError,
     MazdaCommandNotReady,
     MazdaConnectionError,
+    MazdaPinError,
     MazdaError,
     MazdaRateLimitError,
 )
 from mazda.models import (
     AuthToken,
     BatteryCondition,
+    BatteryPreheatPlan,
     ClimateCondition,
     CommandResult,
     CommandResultStatus,
+    RawCommandResult,
     DoorsCondition,
     FuelCondition,
     LampsCondition,
+    SEAT_HEAT_FUNCTION_CODES,
+    SEAT_VENT_FUNCTION_CODES,
     SeatCapabilities,
     SeatsCondition,
     SeatStatus,
@@ -46,7 +51,7 @@ from mazda.models import (
     WindowsCondition,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "MazdaClient",
@@ -69,14 +74,19 @@ __all__ = [
     "MazdaRateLimitError",
     "MazdaCommandAuthError",
     "MazdaCommandNotReady",
+    "MazdaPinError",
     "AuthToken",
     "CommandResult",
     "CommandResultStatus",
+    "RawCommandResult",
     "Vehicle",
     "VehicleCapabilities",
     "VehicleCondition",
+    "SEAT_HEAT_FUNCTION_CODES",
+    "SEAT_VENT_FUNCTION_CODES",
     "SeatCapabilities",
     "BatteryCondition",
+    "BatteryPreheatPlan",
     "FuelCondition",
     "DoorsCondition",
     "WindowsCondition",

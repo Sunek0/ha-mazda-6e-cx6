@@ -19,7 +19,11 @@ async def main():
         return
 
     async with MazdaClient(country=country) as client:
-        await client.login_with_email_password(email, password)
+        token = await client.login_with_email_password(email, password)
+        if token.email_verify:
+            await client.request_device_code(email)
+            code = input("Verification code received by email: ").strip()
+            await client.verify_device_code(email, code)
         print("Login successful.")
 
         vehicles = await client.get_vehicles()

@@ -27,12 +27,15 @@ def _condition(charging_status, raw=None):
 
 
 def test_charging_flag_reads_the_status():
-    assert charging_flag(_condition("2")) is True
+    assert charging_flag(_condition("3")) is True
+    assert charging_flag(_condition("6")) is True
+    assert charging_flag(_condition("4")) is False
+    assert charging_flag(_condition("2")) is False
     assert charging_flag(_condition("0")) is False
     assert charging_flag(_condition(None)) is None
 
 
-def test_charging_flag_only_counts_the_s05_charging_states():
+def test_charging_flag_only_counts_the_charging_states():
     for status in ("0", "1", "2", "5"):
         assert charging_flag(_condition(status, {"ChrgSts": int(status)})) is False
     for status in ("3", "4"):
@@ -43,9 +46,9 @@ def test_charging_flag_is_unknown_for_an_unrecognized_s05_state():
     assert charging_flag(_condition("9", {"ChrgSts": 9})) is None
 
 
-def test_charging_flag_keeps_the_non_s05_semantics():
-    assert charging_flag(_condition("2", {"BcuChrgSts": 2})) is True
-    assert charging_flag(_condition("2", None)) is True
+def test_charging_flag_uses_the_shared_enum_without_mqtt_metadata():
+    assert charging_flag(_condition("3", None)) is True
+    assert charging_flag(_condition("2", None)) is False
 
 
 def test_session_starts_with_the_current_values():
@@ -222,3 +225,10 @@ async def test_manager_removes_the_store():
 
     assert store.removed == 1
     assert manager.attributes("car-1") == {}
+
+
+def test_charging_flag_handles_the_rest_charge_enum():
+    assert charging_flag(_condition("6", None)) is True
+    assert charging_flag(_condition("4", None)) is False
+    assert charging_flag(_condition("7", None)) is False
+    assert charging_flag(_condition("3", None)) is True

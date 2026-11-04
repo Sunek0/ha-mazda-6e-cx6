@@ -861,12 +861,14 @@ def charge_currents(
 
 
 def _gun_code_connected(value: Any) -> Optional[bool]:
-    """Return whether a raw Mazda gun code means connected (None = absent).
+    """Return whether a Mazda gun code means connected (None = absent).
 
-    The current Mazda rule treats ``0`` and ``1`` as not connected and higher
-    codes as connected; it stays conservative until a live 6e/CX-6e capture
+    Normalized MQTT payloads carry booleans; the raw code rule treats ``0`` and
+    ``1`` as not connected and higher codes as connected until a live capture
     confirms the raw code semantics.
     """
+    if isinstance(value, bool):
+        return value
     code = _as_int(value)
     if code is None:
         return None
@@ -1017,10 +1019,10 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
         },
         "window": {
             "windows": [
-                _as_int(params.get("diverWindow")),
-                _as_int(params.get("passengerWindow")),
                 _as_int(params.get("leftRearWindow")),
                 _as_int(params.get("rightRearWindow")),
+                _as_int(params.get("diverWindow")),
+                _as_int(params.get("passengerWindow")),
             ]
         },
         "lamp": {

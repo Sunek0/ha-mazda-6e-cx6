@@ -172,7 +172,7 @@ class MazdaVehicleImage(MazdaEntity, ImageEntity):
     ) -> None:
         """Initialize the vehicle image entity."""
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_vehicle_image"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_vehicle_image"
         ImageEntity.__init__(self, coordinator.hass)
         self._asset_cache: dict[Path, bytes] = {}
         self._api_image: bytes | None = None

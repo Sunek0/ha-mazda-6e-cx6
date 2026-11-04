@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .charging import ChargingSessionManager, charging_flag
 from .mazda import (
+    BatteryPreheatPlan,
     CommandResult,
     CommandResultStatus,
     MazdaAPIError,
@@ -31,6 +32,7 @@ from .mazda import (
 from .const import (
     DOMAIN,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_SCAN_INTERVAL_SECONDS,
     CONF_ACCESS_TOKEN,
     CONF_REFRESH_TOKEN,
     CONF_CAC_TOKEN,
@@ -212,7 +214,10 @@ def _group_was_reported(condition: VehicleCondition, group: str) -> bool:
         keys = _GROUP_KEYS.get(group, frozenset())
         return bool(keys) and any(key in mqtt_raw for key in keys)
     raw = condition.raw_data or {}
-    return _REST_GROUP_KEYS[group] in raw
+    value = raw.get(_REST_GROUP_KEYS[group])
+    if isinstance(value, dict):
+        return bool(value)
+    return value is not None
 
 
 def _retain_unreported_groups(
@@ -245,10 +250,22 @@ def _retain_unreported_groups(
     if pending and charge_paths & pending:
         return
     if not _group_was_reported(condition, "charge"):
-        condition.battery.charging_status = previous.battery.charging_status
-        condition.battery.charger_connected = previous.battery.charger_connected
-        condition.battery.dc_gun_connected = previous.battery.dc_gun_connected
-        condition.battery.ac_gun_connected = previous.battery.ac_gun_connected
+        for field in (
+            "charging_status",
+            "charger_connected",
+            "dc_gun_connected",
+            "ac_gun_connected",
+            "charge_schedule_enabled",
+            "charge_schedule_start",
+            "charge_schedule_end",
+            "charge_plan_id",
+            "charge_plan_type",
+            "charge_plan_time_format",
+            "charge_plan_time_zone",
+            "charge_schedule_end_switch",
+        ):
+            setattr(condition.battery, field, getattr(previous.battery, field))
+        condition.charge_state_label = previous.charge_state_label
 
 
 def _retain_seat_levels(
@@ -273,7 +290,7 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         hass: HomeAssistant,
         entry: ConfigEntry,
         client: MazdaClient,
-        update_interval: timedelta = timedelta(seconds=DEFAULT_SCAN_INTERVAL),
+        update_interval: timedelta = timedelta(minutes=DEFAULT_SCAN_INTERVAL),
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -291,6 +308,9 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         self._optimistic_pending: dict[str, set[str]] = {}
         self._background_tasks: set[asyncio.Task] = set()
         self._capabilities: dict[str, VehicleCapabilities | None] = {}
+        self._battery_preheat_plans: dict[str, BatteryPreheatPlan | None] = {}
+        self.preconditioners: dict[str, Any] = {}
+        self.plan_titles: dict[str, str] = {}
         self.charging: ChargingSessionManager | None = None
         self._charging_read_task: asyncio.Task | None = None
         self._charging_read_stop: asyncio.Event | None = None
@@ -343,6 +363,7 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         for vehicle in self.vehicles:
             try:
                 await self._async_maybe_fetch_capabilities(vehicle)
+                await self._async_maybe_fetch_battery_plan(vehicle)
                 condition = await self._async_fetch_condition(vehicle.car_id)
                 condition = await self._overlay_app_comfort(vehicle, condition)
                 data[vehicle.car_id] = self._apply_optimistic_hold(
@@ -388,6 +409,30 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
     def vehicle_capabilities(self, car_id: str) -> VehicleCapabilities | None:
         """Return the cached capabilities of a vehicle, if they were fetched."""
         return self._capabilities.get(car_id)
+
+    async def _async_maybe_fetch_battery_plan(self, vehicle: Vehicle) -> None:
+        """Fetch the car's battery preheat plan on every refresh."""
+        capabilities = self._capabilities.get(vehicle.car_id)
+        if (
+            capabilities is not None
+            and "#batteryScheduleHeating" not in capabilities.raw_codes
+        ):
+            self._battery_preheat_plans[vehicle.car_id] = None
+            return
+        try:
+            plan = await self.client.get_battery_preheat_plan(vehicle.car_id)
+        except (MazdaError, ValueError, TypeError) as err:
+            _LOGGER.debug(
+                "Mazda battery preheat plan fetch failed for %s: %s",
+                vehicle.car_id,
+                err,
+            )
+            plan = None
+        self._battery_preheat_plans[vehicle.car_id] = plan
+
+    def battery_preheat_plan(self, car_id: str) -> BatteryPreheatPlan | None:
+        """Return the latest battery preheat plan of a vehicle, if any."""
+        return self._battery_preheat_plans.get(car_id)
 
     async def _overlay_app_comfort(
         self, vehicle: Vehicle, condition: VehicleCondition
@@ -706,12 +751,12 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         interval = (
             self.update_interval.total_seconds()
             if self.update_interval is not None
-            else float(DEFAULT_SCAN_INTERVAL)
+            else float(DEFAULT_SCAN_INTERVAL_SECONDS)
         )
         retry_after = max(
             err.retry_after or 0.0,
             interval,
-            float(DEFAULT_SCAN_INTERVAL),
+            float(DEFAULT_SCAN_INTERVAL_SECONDS),
         )
         _LOGGER.warning(
             "Mazda rate limited; deferring the next update by %.0f s: %s",

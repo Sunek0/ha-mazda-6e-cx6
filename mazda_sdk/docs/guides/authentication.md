@@ -1,8 +1,8 @@
 # Authentication guide
 
 How to establish and keep a `MazdaClient` session: the email-code and password logins, the `/v2`
-route variants, the signing keypair, the values to persist, and how to restore, refresh or end a
-session.
+route variants, the new-device verification, the signing keypair, the values to persist, and how to
+restore, refresh or end a session.
 
 > Protocol detail (endpoints, headers, encryption) lives in the
 > [authentication section](../reference/api.md#5-authentication) of the reference. The whole
@@ -25,15 +25,16 @@ async def main() -> None:
         ...  # log in, then read telemetry or send commands
 ```
 
-- `country` is the sales country sent as `selectcountry` and used as the default `salesCountry` in
-  the login flows.
-- `environment` selects the regional gateway set (`prod_eu` for Europe, `preprod_eu` for its
-  preproduction UAT hosts; see [Environments](../reference/api.md#2-environments)).
+- `country` is the sales country; the APK profile sends it as `selectcountry` and the v1 password
+  fallback also uses it as `salesCountry`.
+- `environment` selects the regional gateway set (`prod_eu` for Europe, `preprod_eu` for the
+  preproduction UAT hosts, `asia` for Asia/Pacific; the Asia CA host is inferred and unverified);
+  see [Environments](../reference/api.md#2-environments).
 - `device_id` is a persistent client fingerprint. When you omit it, the SDK generates a random one;
   persist it and reuse it across restarts so the account sees a stable device.
-- `x-os-version` is sent by parity with the verified Changan flow (*unverified*: the Mazda DEX has
-  no literal for it). Every other header carries the declared app identity documented in the
-  [request headers section](../reference/api.md#4-request-headers).
+- `x-os-version` is sent only by the `apk` profile, by parity with the verified Changan flow
+  (*unverified*: the Mazda DEX has no literal for it). Every request carries the declared app
+  identity documented in the [request headers section](../reference/api.md#4-request-headers).
 
 ## 2. Log in with an email code
 
@@ -64,23 +65,42 @@ gateway wait when it is known.
 ## 3. The `/v2` route variants
 
 Both login endpoints exist in the app in a base form and a `/v2` form (`email-code-in/v2`,
-`email-pass-in/v2`). Pass `use_v2=True` to select the newer route; the request body is the same in
-both variants. Which variant the gateway prefers has not been verified with a real account
+`email-pass-in/v2`). The password login uses `/v2` by default; the email-code login keeps the v1
+route unless `use_v2=True` is passed. The bodies differ: the password `/v2` body sends `loginTime`
+and no `salesCountry`, while the v1 body sends `salesCountry` and no `loginTime`
 ([reference](../reference/api.md#55-the-v2-route-variants)).
 
-## 4. Log in with a password (unverified)
+## 4. Log in with a password
 
-`login_with_email_password(email, password)` calls the route recovered from the app
-(`LoginApi.emailLoginByPwd`). The app method body is VMP-extracted, so the field names are modelled
-on the email-code flow and are **not verified** against live traffic; the verification-code flow is
-the documented path.
+`login_with_email_password(email, password)` uses the app's `/v2` route by default. The v2 body
+follows the third-party live evidence (`{loginTime, email, password, pubKey}`); pass
+`use_v2=False` for the v1 fallback (`{salesCountry, email, password, pubKey}`). Our own live
+capture is still pending.
 
 ```python
 token = await client.login_with_email_password("you@example.com", "test-password")
 ```
 
 Both the email and the password are RSA-encrypted before they leave the process
-([reference](../reference/api.md#54-password-login-unverified)).
+([reference](../reference/api.md#54-password-login)).
+
+### 4.1 New-device email verification
+
+When the gateway does not trust the `deviceid` yet, the login result carries
+`token.email_verify = True`. The SDK does not send the device code on its own: request it, ask the
+user for it and confirm it before reading vehicles.
+
+```python
+token = await client.login_with_email_password(email, password)
+if token.email_verify:
+    await client.request_device_code(email)
+    code = input("Verification code received by email: ").strip()
+    await client.verify_device_code(email, code)
+```
+
+`verify_device_code` clears `client.email_verify`. The endpoints are
+`cma-app-user/api/send-email/device-login/send` and `cma-app-user/api/login-device/email-verify`
+([reference](../reference/api.md#541-new-device-email-verification)).
 
 ## 5. The signing keypair
 

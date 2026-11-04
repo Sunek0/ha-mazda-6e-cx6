@@ -55,3 +55,10 @@ class CommandResult(BaseModel):
             error_message=str(error_message) if error_message is not None else None,
             raw=payload,
         )
+
+
+class RawCommandResult(BaseModel):
+    """Diagnostics result of an arbitrary signed control command."""
+
+    command_id: str
+    result: Optional[CommandResult] = None

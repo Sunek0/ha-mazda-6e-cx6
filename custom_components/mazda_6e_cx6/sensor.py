@@ -33,15 +33,7 @@ from .const import (
 )
 from .coordinator import MazdaDataUpdateCoordinator
 from .mazda import MazdaClient
-from .mazda.mqtt import (
-    CHARGE_STATE_AC_CHARGING,
-    CHARGE_STATE_AC_CONNECTED,
-    CHARGE_STATE_CHARGE_STOPPED,
-    CHARGE_STATE_DC_CHARGING,
-    CHARGE_STATE_DC_CONNECTED,
-    CHARGE_STATE_NOT_CHARGING,
-    charge_state,
-)
+from .entity import MazdaPreconditionEntity, vehicle_device_info
 from .runtime_data import MazdaConfigEntry
 from .vehicle_model import seat_supported, supports_fuel
 
@@ -63,16 +55,15 @@ def format_hours_minutes(minutes: int | None) -> str | None:
 
 def _charge_mode(condition: Any, vehicle: Any) -> str | None:
     """Return ``ac``/``dc`` while connected or charging, else unknown."""
-    state = charge_state(condition.battery.charging_status)
-    if state in (CHARGE_STATE_AC_CONNECTED, CHARGE_STATE_AC_CHARGING):
+    label = condition.charge_state_label
+    if label in ("ac_connected", "ac_charging"):
         return "ac"
-    if state in (CHARGE_STATE_DC_CONNECTED, CHARGE_STATE_DC_CHARGING):
+    if label in ("dc_connected", "dc_charging"):
         return "dc"
-    if state in (CHARGE_STATE_NOT_CHARGING, CHARGE_STATE_CHARGE_STOPPED):
-        if condition.battery.ac_gun_connected:
-            return "ac"
-        if condition.battery.dc_gun_connected:
-            return "dc"
+    if condition.battery.ac_gun_connected:
+        return "ac"
+    if condition.battery.dc_gun_connected:
+        return "dc"
     return None
 
 def build_sensors(
@@ -93,18 +84,19 @@ def build_sensors(
 
     if isinstance(coordinator.client, MazdaClient):
         capabilities = coordinator.vehicle_capabilities(vehicle.car_id)
+        condition = coordinator.data.get(vehicle.car_id)
 
         for key in ("front_left", "front_right", "rear_left", "rear_right"):
             entities.append(MazdaTirePressureSensor(coordinator, vehicle, key))
 
         for position in ("front_left", "front_right", "rear_left", "rear_right"):
-            if seat_supported(capabilities, position, "heating") is False:
+            if seat_supported(capabilities, condition, position, "heating") is False:
                 continue
             entities.append(
                 MazdaSeatLevelSensor(coordinator, vehicle, position, "heating_level")
             )
         for position in ("front_left", "front_right"):
-            if seat_supported(capabilities, position, "ventilation") is False:
+            if seat_supported(capabilities, condition, position, "ventilation") is False:
                 continue
             entities.append(
                 MazdaSeatLevelSensor(coordinator, vehicle, position, "ventilation_level")
@@ -134,6 +126,21 @@ async def async_setup_entry(
 
     for vehicle in coordinator.vehicles:
         entities.extend(build_sensors(coordinator, vehicle))
+        preconditioner = coordinator.preconditioners.get(vehicle.car_id)
+        if preconditioner is not None:
+            entities.extend(
+                [
+                    MazdaPreconditionNextDepartureSensor(
+                        coordinator, vehicle, preconditioner
+                    ),
+                    MazdaPreconditionNextStartSensor(
+                        coordinator, vehicle, preconditioner
+                    ),
+                    MazdaPreconditionForecastSensor(
+                        coordinator, vehicle, preconditioner
+                    ),
+                ]
+            )
 
     async_add_entities(entities)
 
@@ -151,12 +158,7 @@ class MazdaBaseSensor(CoordinatorEntity[MazdaDataUpdateCoordinator], SensorEntit
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information for Home Assistant."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.vehicle.car_id)},
-            name=self.vehicle.series_name or DEFAULT_MODEL,
-            manufacturer=MANUFACTURER,
-            model=self.vehicle.series_name or DEFAULT_MODEL,
-        )
+        return vehicle_device_info(self.vehicle)
 
 class MazdaBatterySocSensor(MazdaBaseSensor):
     """Battery State of Charge (%) sensor."""
@@ -168,7 +170,7 @@ class MazdaBatterySocSensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_battery_soc"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_battery_soc"
         self._attr_translation_key = "battery_level"
 
     @property
@@ -187,7 +189,7 @@ class MazdaRemainingRangeSensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_remaining_range"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_remaining_range"
         self._attr_translation_key = "remaining_range"
 
     @property
@@ -206,7 +208,7 @@ class MazdaOdometerSensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_total_odometer"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_total_odometer"
         self._attr_translation_key = "total_odometer"
 
     @property
@@ -225,7 +227,7 @@ class MazdaMileageYesterdaySensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_mileage_yesterday"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_mileage_yesterday"
         self._attr_translation_key = "mileage_yesterday"
 
     @property
@@ -244,7 +246,7 @@ class MazdaTripMileageSensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_trip_mileage"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_trip_mileage"
         self._attr_translation_key = "trip_mileage"
 
     @property
@@ -257,6 +259,7 @@ class MazdaTirePressureSensor(MazdaBaseSensor):
     """Tire pressure (bar) sensor for international vehicles."""
 
     _attr_device_class = SensorDeviceClass.PRESSURE
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "bar"
     _attr_icon = "mdi:tire"
@@ -264,7 +267,7 @@ class MazdaTirePressureSensor(MazdaBaseSensor):
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any, key: str) -> None:
         super().__init__(coordinator, vehicle)
         self._key = key
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_tire_{key}_pressure"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_tire_{key}_pressure"
         self._attr_translation_key = f"tire_pressure_{key}"
 
     @property
@@ -291,7 +294,7 @@ class MazdaSeatLevelSensor(MazdaBaseSensor):
         super().__init__(coordinator, vehicle)
         self._position = position
         self._kind = kind
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_seat_{position}_{kind}"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_seat_{position}_{kind}"
         self._attr_translation_key = f"seat_{kind}_{position}"
 
     @property
@@ -310,7 +313,7 @@ class MazdaSteeringWheelHeaterLevelSensor(MazdaBaseSensor):
 
     def __init__(self, coordinator: MazdaDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_steering_wheel_heater_level"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_steering_wheel_heater_level"
         self._attr_translation_key = "steering_wheel_heater_level"
 
     @property
@@ -335,6 +338,7 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfSpeed.KILOMETERS_PER_HOUR,
         icon="mdi:speedometer",
+        entity_registry_enabled_default=False,
     ),
     MazdaSensorDescription(
         key="inside_temperature",
@@ -371,6 +375,7 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=DENSITY_MICROGRAMS_PER_CUBIC_METER,
         icon="mdi:blur",
+        entity_registry_enabled_default=False,
     ),
     MazdaSensorDescription(
         key="air_quality_level",
@@ -385,12 +390,23 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
     MazdaSensorDescription(
         key="charge_status",
         name="Charge Status",
-        value_fn=lambda cond, vehicle: cond.battery.charging_status,
-        device_class=None,
+        value_fn=lambda cond, vehicle: cond.charge_state_label,
+        device_class=SensorDeviceClass.ENUM,
         state_class=None,
         native_unit_of_measurement=None,
         icon="mdi:battery-charging",
         entity_category=EntityCategory.DIAGNOSTIC,
+        options=(
+            "not_charging",
+            "ac_connected",
+            "dc_connected",
+            "ac_charging",
+            "dc_charging",
+            "charge_stopped",
+            "completed",
+            "charging",
+            "paused",
+        ),
     ),
     MazdaSensorDescription(
         key="charge_current",
@@ -409,6 +425,7 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         icon="mdi:current-ac",
+        entity_registry_enabled_default=False,
     ),
     MazdaSensorDescription(
         key="dc_charge_current",
@@ -418,6 +435,7 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         icon="mdi:current-dc",
+        entity_registry_enabled_default=False,
     ),
     MazdaSensorDescription(
         key="remaining_charge_time",
@@ -510,22 +528,24 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
     MazdaSensorDescription(
         key="vehicle_status",
         name="Vehicle Status",
-        value_fn=lambda cond, vehicle: cond.vehicle_status,
-        device_class=None,
+        value_fn=lambda cond, vehicle: cond.vehicle_state_label,
+        device_class=SensorDeviceClass.ENUM,
         state_class=None,
         native_unit_of_measurement=None,
         icon="mdi:car-info",
         entity_category=EntityCategory.DIAGNOSTIC,
+        options=("driving", "parked"),
     ),
     MazdaSensorDescription(
         key="power_status",
         name="Power Status",
-        value_fn=lambda cond, vehicle: cond.power_status,
-        device_class=None,
+        value_fn=lambda cond, vehicle: cond.power_state_label,
+        device_class=SensorDeviceClass.ENUM,
         state_class=None,
         native_unit_of_measurement=None,
         icon="mdi:power",
         entity_category=EntityCategory.DIAGNOSTIC,
+        options=("off", "accessory", "on"),
     ),
     MazdaSensorDescription(
         key="gear",
@@ -576,7 +596,7 @@ class MazdaSensor(MazdaBaseSensor):
     ) -> None:
         super().__init__(coordinator, vehicle)
         self.entity_description = description
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_{description.key}"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_{description.key}"
         self._attr_translation_key = description.key
         if description.device_class is not None:
             self._attr_device_class = description.device_class
@@ -600,3 +620,91 @@ class MazdaSensor(MazdaBaseSensor):
         if not cond:
             return None
         return self.entity_description.value_fn(cond, self.vehicle)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose the raw protocol code next to a human-readable state."""
+        cond = self.coordinator.data.get(self._car_id)
+        if not cond:
+            return None
+        key = self.entity_description.key
+        if key == "charge_status":
+            return {"raw_code": cond.battery.charging_status}
+        if key == "vehicle_status":
+            return {"raw_code": cond.vehicle_status}
+        if key == "power_status":
+            return {"raw_code": cond.power_status}
+        return None
+
+
+class MazdaPreconditionNextDepartureSensor(MazdaPreconditionEntity, SensorEntity):
+    """Next departure of the enabled departure plans."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:car-clock"
+
+    def __init__(self, coordinator, vehicle, preconditioner) -> None:
+        """Initialize the next-departure sensor."""
+        super().__init__(coordinator, vehicle, preconditioner)
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_precondition_next_departure"
+        self._attr_translation_key = "precondition_next_departure"
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return the next departure."""
+        return self.preconditioner.next_departure()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the plan and the last run."""
+        slot = self.preconditioner.next_slot()
+        return {
+            "plan": slot[1].name if slot else None,
+            "last_run": self.preconditioner.last_run,
+        }
+
+
+class MazdaPreconditionNextStartSensor(MazdaPreconditionEntity, SensorEntity):
+    """Start time of the next automatic preconditioning run."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:clock-start"
+
+    def __init__(self, coordinator, vehicle, preconditioner) -> None:
+        """Initialize the next-start sensor."""
+        super().__init__(coordinator, vehicle, preconditioner)
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_precondition_next_start"
+        self._attr_translation_key = "precondition_next_start"
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return the next start."""
+        return self.preconditioner.next_start()
+
+
+class MazdaPreconditionForecastSensor(MazdaPreconditionEntity, SensorEntity):
+    """Forecast temperature at the next departure."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_icon = "mdi:thermometer"
+
+    def __init__(self, coordinator, vehicle, preconditioner) -> None:
+        """Initialize the forecast sensor."""
+        super().__init__(coordinator, vehicle, preconditioner)
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_precondition_forecast"
+        self._attr_translation_key = "precondition_departure_temperature"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the forecast temperature."""
+        return self.preconditioner.departure_forecast
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose where the forecast came from."""
+        slot = self.preconditioner.next_slot()
+        return {
+            "forecast_type": self.preconditioner.departure_forecast_type,
+            "departure": slot[0].isoformat() if slot else None,
+        }

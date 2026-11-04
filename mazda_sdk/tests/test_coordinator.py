@@ -53,6 +53,9 @@ class _FakeIntlClient(MazdaClient):
         self.condition_power_on: bool | None = None
         self.http_condition: VehicleCondition | None = None
         self.capabilities_calls = 0
+        self.heating_plan_calls = 0
+        self.heating_plans: list[dict] = []
+        self.heating_plan_error: Exception | None = None
         self.capabilities: VehicleCapabilities | None = None
         self.capabilities_error: Exception | None = None
         self.refresh_calls = 0
@@ -82,6 +85,12 @@ class _FakeIntlClient(MazdaClient):
         if self.capabilities_error is not None:
             raise self.capabilities_error
         return self.capabilities
+
+    async def get_heating_plans(self, vehicle_id: str) -> list[dict]:
+        self.heating_plan_calls += 1
+        if self.heating_plan_error is not None:
+            raise self.heating_plan_error
+        return self.heating_plans
 
     async def get_vehicle_condition(
         self, vehicle_id: str, vin: str | None = None
@@ -114,6 +123,8 @@ def _coordinator(
     coordinator._optimistic_holds = {}
     coordinator._optimistic_pending = {}
     coordinator._background_tasks = set()
+    coordinator._capabilities = {}
+    coordinator._battery_preheat_plans = {}
     coordinator.charging = None
     coordinator._charging_read_task = None
     coordinator._charging_read_stop = None
@@ -976,6 +987,56 @@ async def test_capabilities_failure_is_cached_without_raising():
     assert coordinator.vehicle_capabilities("car-1") is None
 
 
+@pytest.mark.asyncio
+async def test_battery_preheat_plan_refreshed_every_time():
+    client = _FakeIntlClient([])
+    client.heating_plans = [
+        {"planId": "other", "planType": 1},
+        {"planId": "heat", "planType": 0, "isValid": 0},
+    ]
+    coordinator, _ = _coordinator(client)
+    coordinator._battery_preheat_plans = {}
+    vehicle = Vehicle(car_id="car-1", vin="VIN")
+
+    await coordinator._async_maybe_fetch_battery_plan(vehicle)
+    await coordinator._async_maybe_fetch_battery_plan(vehicle)
+
+    assert client.heating_plan_calls == 2
+    plan = coordinator.battery_preheat_plan("car-1")
+    assert plan is not None
+    assert plan.plan_id == "heat"
+    assert plan.plan_type == 0
+    assert plan.is_valid is False
+
+
+@pytest.mark.asyncio
+async def test_battery_preheat_plan_skipped_without_capability():
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator._capabilities["car-1"] = VehicleCapabilities.from_codes([])
+    coordinator._battery_preheat_plans = {}
+    vehicle = Vehicle(car_id="car-1", vin="VIN")
+
+    await coordinator._async_maybe_fetch_battery_plan(vehicle)
+
+    assert client.heating_plan_calls == 0
+    assert coordinator.battery_preheat_plan("car-1") is None
+
+
+@pytest.mark.asyncio
+async def test_battery_preheat_plan_failure_is_cached_as_none():
+    client = _FakeIntlClient([])
+    client.heating_plan_error = MazdaAPIError("plan endpoint down")
+    coordinator, _ = _coordinator(client)
+    coordinator._battery_preheat_plans = {}
+    vehicle = Vehicle(car_id="car-1", vin="VIN")
+
+    await coordinator._async_maybe_fetch_battery_plan(vehicle)
+
+    assert client.heating_plan_calls == 1
+    assert coordinator.battery_preheat_plan("car-1") is None
+
+
 class _VehicleListClient(MazdaClient):
     """Fake client returning a scripted account vehicle list."""
 
@@ -1024,7 +1085,7 @@ async def test_rate_limited_update_defers_past_the_scan_interval():
     with pytest.raises(UpdateFailed) as err:
         await coordinator._async_update_data()
 
-    assert err.value.retry_after == 120.0
+    assert err.value.retry_after == 300.0
 
 
 @pytest.mark.asyncio

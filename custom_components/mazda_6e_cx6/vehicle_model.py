@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from .mazda import SEAT_HEAT_FUNCTION_CODES, SEAT_VENT_FUNCTION_CODES
+
 
 def normalize_model(*values: str | None) -> str:
     """Upper-case alphanumerics of the given model fields, for containment checks."""
@@ -38,19 +40,39 @@ def supports_fuel(vehicle: Any, capabilities: Any) -> bool:
     return not is_bev(vehicle)
 
 
-def seat_supported(
-    capabilities: Any, position: str, kind: str
-) -> bool | None:
-    """Return whether a seat position supports heating or ventilation.
+def capability_supports(capabilities: Any, *codes: str) -> bool | None:
+    """Return whether a vehicle declares one of the function codes.
 
-    ``None`` means the capabilities are unknown (the function configuration was
-    not fetched), in which case callers keep the entity so a transient failure
-    does not hide it. ``False`` means the vehicle explicitly does not declare
-    the function and the entity must not be created.
+    ``None`` means the capabilities are unknown, so callers keep the entity
+    instead of hiding it on a transient function-config failure.
     """
     if capabilities is None:
         return None
-    seat = (getattr(capabilities, "seats", None) or {}).get(position)
-    if seat is None:
+    raw_codes = getattr(capabilities, "raw_codes", None) or []
+    return any(code in raw_codes for code in codes)
+
+
+def seat_supported(
+    capabilities: Any, status: Any, position: str, kind: str
+) -> bool | None:
+    """Return whether a seat position supports heating or ventilation.
+
+    When the car declares any seat function code, the typed capability decides.
+    Cars that declare no seat code at all fall back to the telemetry they report,
+    like the live reference: a reported level means the seat exists. ``None``
+    keeps the entity when the function configuration could not be fetched.
+    """
+    if capabilities is None:
         return None
-    return bool(getattr(seat, kind, False))
+    code_map = (
+        SEAT_HEAT_FUNCTION_CODES if kind == "heating" else SEAT_VENT_FUNCTION_CODES
+    )
+    if any(code in (capabilities.raw_codes or []) for code in code_map.values()):
+        seat = (getattr(capabilities, "seats", None) or {}).get(position)
+        if seat is None:
+            return None
+        return bool(getattr(seat, kind, False))
+    if status is None:
+        return None
+    field = "heating_level" if kind == "heating" else "ventilation_level"
+    return getattr(getattr(status.seats, position), field) is not None

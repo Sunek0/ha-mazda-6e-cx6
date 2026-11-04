@@ -51,6 +51,14 @@ class MazdaCommandNotReady(MazdaAuthError):
     """Raised when remote-command prerequisites are missing."""
 
 
+class MazdaPinError(MazdaError):
+    """Raised when the control PIN is rejected, with the attempts left."""
+
+    def __init__(self, message: str, attempts_left: int | None = None) -> None:
+        super().__init__(message)
+        self.attempts_left = attempts_left
+
+
 def parse_retry_after(value: str | None) -> float | None:
     """Parse an HTTP ``Retry-After`` header, delta-seconds or HTTP-date.
 

@@ -12,6 +12,11 @@ MAZDA_EU_BASE_URL = "https://cma-m.iov.changanauto.com.de"
 MAZDA_EU_CA_BASE_URL = "https://ca-m.iov.changanauto.com.de"
 MAZDA_EU_PREPROD_BASE_URL = "https://cma-m-uat.iov.changanauto.com.de"
 MAZDA_EU_PREPROD_CA_BASE_URL = "https://ca-m-uat.iov.changanauto.com.de"
+# The Asia/Pacific hosts and app id come from the APK ASEAN environment
+# (`prod_g_new`); the live community reference confirms the REST host.
+MAZDA_ASIA_BASE_URL = "https://cma.iov.changanauto.sg"
+MAZDA_ASIA_CA_BASE_URL = "https://ca-m.iov.changanauto.sg"
+MAZDA_ASIA_APP_ID = "com.cma.mazda.sg"
 
 MAZDA_APP_ID = "com.cma.mazda.eu"
 
@@ -45,6 +50,13 @@ MAZDA_ENVIRONMENTS: dict[str, MazdaEnvironment] = {
             MAZDA_EU_PREPROD_BASE_URL,
             MAZDA_EU_PREPROD_CA_BASE_URL,
         ),
+        MazdaEnvironment(
+            "asia",
+            "Asia/Pacific",
+            MAZDA_ASIA_APP_ID,
+            MAZDA_ASIA_BASE_URL,
+            MAZDA_ASIA_CA_BASE_URL,
+        ),
     )
 }
 DEFAULT_MAZDA_ENVIRONMENT = "prod_eu"
@@ -72,12 +84,19 @@ MAZDA_REFRESH_TOKEN = "/cma-app-gw/cma-app-auth/api/auth/refresh-token"
 
 # Vehicle endpoints (cma-app-user / cma-app-car-condition)
 MAZDA_GET_MY_CARS = "/cma-app-gw/cma-app-user/api/car/vehicles"
+# Some accounts only expose the vehicle list on this sibling route.
+MAZDA_GET_MY_CARS_FALLBACK = "/cma-app-gw/cma-app-user/api/vehicle/vehicles"
 # Only the v2 condition route exists in the Mazda app.
 MAZDA_GET_VEHICLE_CONDITION = "/cma-app-gw/cma-app-car-condition/api/vehicle/condition/v2"
 # Per-vehicle function configuration (CarApi.getCarConfig in the app DEX)
 MAZDA_GET_FUNCTION_CONFIG = "/cma-app-gw/cma-app-user/api/vehicle/function-config"
 
+# New-device email verification (cma-app-user)
+MAZDA_SEND_DEVICE_CODE = "/cma-app-gw/cma-app-user/api/send-email/device-login/send"
+MAZDA_VERIFY_DEVICE_CODE = "/cma-app-gw/cma-app-user/api/login-device/email-verify"
+
 # Control endpoints (cma-app-car-control)
+MAZDA_CONTROL_PREFIX = "/cma-app-gw/cma-app-car-control/api/control"
 MAZDA_GET_SERIAL_NO = "/cma-app-gw/cma-app-car-control/api/serial-no/get"
 MAZDA_CHECK_CONTROL_CODE = "/cma-app-gw/cma-app-car-control/api/security-code/check-code"
 MAZDA_GET_SECURITY_CODE_STATUS = "/cma-app-gw/cma-app-car-control/api/security-code/get-status"

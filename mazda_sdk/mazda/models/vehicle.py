@@ -139,7 +139,9 @@ class TireStatus(BaseModel):
     """Tire Pressure & Temperature."""
     pressure_bar: Optional[float] = None
     temperature_c: Optional[float] = None
-    alarm: bool = False
+    alarm: Optional[bool] = Field(
+        default=None, description="Tire alarm state; None when not reported"
+    )
 
 
 class TiresCondition(BaseModel):
@@ -155,8 +157,12 @@ class BatteryCondition(BaseModel):
     soc_percentage: Optional[int] = Field(default=None, ge=0, le=100, description="Battery State of Charge (%)")
     remaining_range_km: Optional[int] = Field(default=None, description="Estimated remaining range in km")
     charging_status: Optional[str] = Field(default=None, description="Charging / Discharging / Idle")
-    charger_connected: bool = Field(default=False, description="Is charging cable plugged in")
-    dc_gun_connected: bool = Field(default=False, description="Is the DC charging gun connected")
+    charger_connected: Optional[bool] = Field(
+        default=None, description="Is charging cable plugged in; None when not reported"
+    )
+    dc_gun_connected: Optional[bool] = Field(
+        default=None, description="Is the DC charging gun connected; None when not reported"
+    )
     ac_gun_connected: Optional[bool] = Field(
         default=None,
         description="Is the AC charging gun connected; None when the vehicle did not report it",
@@ -167,12 +173,39 @@ class BatteryCondition(BaseModel):
     remaining_charge_time_min: Optional[int] = Field(default=None, description="Remaining charge time in minutes")
     charge_limit_percent: Optional[int] = Field(default=None, ge=0, le=100, description="Maximum charge percentage")
     charge_schedule_enabled: bool = Field(default=False, description="Is the charging schedule enabled")
+    charge_schedule_end_switch: Optional[int] = Field(
+        default=None, description="Raw endSwitch value of the charging plan"
+    )
     charge_schedule_start: Optional[str] = Field(default=None, description="Charging schedule start time")
     charge_schedule_end: Optional[str] = Field(default=None, description="Charging schedule end time")
     charge_plan_id: Optional[str] = Field(default=None, description="Charging plan identifier")
     charge_plan_type: Optional[int] = Field(default=None, description="Charging plan type")
     charge_plan_time_format: Optional[int] = Field(default=None, description="Charging plan time format")
     charge_plan_time_zone: Optional[str] = Field(default=None, description="Charging plan time zone")
+
+
+class BatteryPreheatPlan(BaseModel):
+    """The car's own battery preheating plan (planType 0)."""
+
+    plan_id: Optional[str] = Field(default=None, description="Plan identifier")
+    plan_type: int = Field(default=0, description="Plan type; 0 is the battery preheat plan")
+    end_data: Optional[str] = Field(default=None, description="Plan end time, YYYYmmddHHMMSS")
+    is_valid: bool = Field(default=False, description="Is the plan enabled in the car")
+    raw: dict[str, Any] = Field(default_factory=dict, repr=False, description="Raw plan payload")
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "BatteryPreheatPlan":
+        """Build the typed plan from a raw gateway entry."""
+        plan_id = payload.get("planId")
+        end_data = payload.get("endData")
+        valid = payload.get("isValid", payload.get("enabled", False))
+        return cls(
+            plan_id=str(plan_id) if plan_id is not None else None,
+            plan_type=int(payload.get("planType") or 0),
+            end_data=str(end_data) if end_data is not None else None,
+            is_valid=valid is True or str(valid).lower() in ("1", "true"),
+            raw=dict(payload),
+        )
 
 
 class FuelCondition(BaseModel):
@@ -186,23 +219,25 @@ class FuelCondition(BaseModel):
 
 class DoorsCondition(BaseModel):
     """Vehicle doors and trunk status."""
-    locked: bool = Field(default=True, description="Are doors locked")
+    locked: Optional[bool] = Field(
+        default=None, description="Are doors locked; None when not reported"
+    )
     driver_locked: Optional[bool] = Field(default=None, description="Is the driver door locked")
     passenger_locked: Optional[bool] = Field(default=None, description="Is the passenger door locked")
-    driver_door_open: bool = False
-    passenger_door_open: bool = False
-    rear_left_door_open: bool = False
-    rear_right_door_open: bool = False
-    trunk_open: bool = False
-    hood_open: bool = False
+    driver_door_open: Optional[bool] = None
+    passenger_door_open: Optional[bool] = None
+    rear_left_door_open: Optional[bool] = None
+    rear_right_door_open: Optional[bool] = None
+    trunk_open: Optional[bool] = None
+    hood_open: Optional[bool] = None
 
 
 class WindowsCondition(BaseModel):
     """Vehicle window positions."""
-    front_left_open: bool = False
-    front_right_open: bool = False
-    rear_left_open: bool = False
-    rear_right_open: bool = False
+    front_left_open: Optional[bool] = None
+    front_right_open: Optional[bool] = None
+    rear_left_open: Optional[bool] = None
+    rear_right_open: Optional[bool] = None
 
 
 class SeatStatus(BaseModel):
@@ -250,13 +285,13 @@ class ClimateCondition(BaseModel):
 
 class LampsCondition(BaseModel):
     """Exterior lamp status."""
-    high_beam: bool = False
-    low_beam: bool = False
-    position_lamp: bool = False
-    front_fog: bool = False
-    rear_fog: bool = False
-    left_turn: bool = False
-    right_turn: bool = False
+    high_beam: Optional[bool] = None
+    low_beam: Optional[bool] = None
+    position_lamp: Optional[bool] = None
+    front_fog: Optional[bool] = None
+    rear_fog: Optional[bool] = None
+    left_turn: Optional[bool] = None
+    right_turn: Optional[bool] = None
 
 
 class VehicleCondition(BaseModel):
@@ -275,6 +310,16 @@ class VehicleCondition(BaseModel):
     epb_status: Optional[int] = Field(default=None, description="Raw electronic parking brake status")
     power_status: Optional[int] = Field(default=None, description="Raw power status value")
     vehicle_status: Optional[int] = Field(default=None, description="Raw vehicle status value")
+    vehicle_state_label: Optional[str] = Field(
+        default=None, description="Human-readable vehicle state (driving/parked)"
+    )
+    power_state_label: Optional[str] = Field(
+        default=None, description="Human-readable power state (off/accessory/on)"
+    )
+    charge_state_label: Optional[str] = Field(
+        default=None,
+        description="Human-readable charge state (not_charging/ac_connected/...)",
+    )
     engine_on: bool = Field(default=False, description="Is the engine/drivetrain running")
     connected: Optional[bool] = Field(default=None, description="Is the vehicle connected to the cloud")
     battery: BatteryCondition = Field(default_factory=BatteryCondition)

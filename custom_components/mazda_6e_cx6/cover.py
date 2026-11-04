@@ -44,7 +44,6 @@ async def async_setup_entry(
             MazdaWindowsCover(coordinator, vehicle),
             MazdaTrunkCover(coordinator, vehicle),
         ],
-        requires_control_pin=True,
     )
 
 class MazdaWindowsCover(MazdaEntity, CoverEntity):
@@ -58,7 +57,7 @@ class MazdaWindowsCover(MazdaEntity, CoverEntity):
     ) -> None:
         """Initialize the window cover."""
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_windows_cover"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_windows_cover"
         self._attr_translation_key = "windows"
 
     @property
@@ -67,13 +66,17 @@ class MazdaWindowsCover(MazdaEntity, CoverEntity):
         cond = self.condition
         if not cond:
             return None
-        windows = cond.windows
-        return not (
-            windows.front_left_open
-            or windows.front_right_open
-            or windows.rear_left_open
-            or windows.rear_right_open
-        )
+        values = [
+            cond.windows.front_left_open,
+            cond.windows.front_right_open,
+            cond.windows.rear_left_open,
+            cond.windows.rear_right_open,
+        ]
+        if any(value is True for value in values):
+            return False
+        if all(value is False for value in values):
+            return True
+        return None
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the windows."""
@@ -102,14 +105,16 @@ class MazdaTrunkCover(MazdaEntity, CoverEntity):
     ) -> None:
         """Initialize the trunk cover."""
         super().__init__(coordinator, vehicle)
-        self._attr_unique_id = f"mazda_{vehicle.car_id}_boot_cover"
+        self._attr_unique_id = f"{vehicle.vin or vehicle.car_id}_boot_cover"
         self._attr_translation_key = "trunk"
 
     @property
     def is_closed(self) -> bool | None:
         """Return True when the trunk is closed."""
         cond = self.condition
-        return None if cond is None else not cond.doors.trunk_open
+        if cond is None or cond.doors.trunk_open is None:
+            return None
+        return not cond.doors.trunk_open
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the trunk."""

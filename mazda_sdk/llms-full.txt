@@ -28,10 +28,12 @@ Changan Deepal L07 and S07 twins). It talks to the CMA gateway the **MAZDA 6e & 
 
 - ⚡ **Async:** built on `httpx` and `asyncio`.
 - 🔐 **Authentication:** email login with a verification code or a password (`cma-app-auth`), with
-  the RSA encryption the app uses, the `/v2` route variants, session refresh and logout.
+  the RSA encryption the app uses, the `/v2` password route by default, the new-device email
+  verification flow, session refresh and logout.
 - 🚗 **Telemetry:** vehicle list, function configuration and condition (battery and charge state,
   AC/DC gun flags, charge currents, range, odometer, doors, windows, climate, seats, tires and fuel
-  on PHEVs). The charging state is the `ChrgSts` enum (`0`-`5`), not a non-zero flag.
+  on PHEVs). MQTT uses the `ChrgSts` enum (`0`-`5`); REST also accepts the app's `0/4/6/7`
+  completed/charging/paused states, never a non-zero flag.
 - 📅 **Plans:** read the stored departure and heating plans, and write charge, departure and
   heating-plan commands.
 - 📡 **MQTT:** CA bootstrap (`getConnConf`, `appGetCarConfFunc`, `getAuthTokenByUserId`) and live
@@ -75,10 +77,11 @@ also run from a clean checkout with any interpreter that has the runtime depende
 | --- | --- | --- |
 | `prod_eu` (default) | `https://cma-m.iov.changanauto.com.de/cma-app-gw` | `https://ca-m.iov.changanauto.com.de/user-apigw` |
 | `preprod_eu` | `https://cma-m-uat.iov.changanauto.com.de/cma-app-gw` | `https://ca-m-uat.iov.changanauto.com.de/user-apigw` |
+| `asia` | `https://cma.iov.changanauto.sg/cma-app-gw` | `https://ca-m.iov.changanauto.sg/user-apigw` |
 
-The SDK identifies itself with `appid: com.cma.mazda.eu` and `appversion: V1.2.0` (the EU
-production values from the app's `MazdaEnvBean`). The app's ASEAN environments (`prod_g_new`,
-`preprod_g_new`) are not implemented.
+The SDK defaults to the live-tested reference identification profile (`appid: cma`, `appversion:
+V1.2.3`, iOS headers). Set `client_profile="apk"` to send the APK-derived Android profile
+(`com.cma.mazda.eu`, `V1.2.0`). The EU values come from the app's `MazdaEnvBean`; the Asia hosts and `com.cma.mazda.sg` app id come from its APK ASEAN environment and the CA host is not verified live.
 
 ## Quickstart: password login
 
@@ -90,7 +93,11 @@ from mazda import MazdaClient
 
 async def main() -> None:
     async with MazdaClient(country="ES") as client:
-        await client.login_with_email_password("you@example.com", "test-password")
+        token = await client.login_with_email_password("you@example.com", "test-password")
+        if token.email_verify:
+            await client.request_device_code("you@example.com")
+            code = input("Verification code received by email: ").strip()
+            await client.verify_device_code("you@example.com", code)
 
         vehicles = await client.get_vehicles()
         for vehicle in vehicles:
@@ -105,9 +112,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The password-login request body is recovered from the app and **not verified** against live
-traffic; the app also exposes `/v2` route variants, which the SDK uses with `use_v2=True`. The
-verification-code flow below is the documented path.
+The password login uses the app's `/v2` route by default and sends `loginTime`; pass
+`use_v2=False` only for the v1 fallback, which keeps `salesCountry`. When the gateway does not
+trust the `deviceid` yet, the login result carries `email_verify=True`: request the device code,
+ask the user for it and call `verify_device_code` before reading vehicles. The password-login body
+is based on third-party live evidence and our own capture is still pending.
 
 Runnable example: `python mazda_sdk/examples/basic_status.py` (reads `MAZDA_EMAIL` and
 `MAZDA_PASSWORD` from the environment).
@@ -335,8 +344,8 @@ LLM files in the same change.
 # Authentication guide
 
 How to establish and keep a `MazdaClient` session: the email-code and password logins, the `/v2`
-route variants, the signing keypair, the values to persist, and how to restore, refresh or end a
-session.
+route variants, the new-device verification, the signing keypair, the values to persist, and how to
+restore, refresh or end a session.
 
 > Protocol detail (endpoints, headers, encryption) lives in the
 > [authentication section](../reference/api.md#5-authentication) of the reference. The whole
@@ -359,15 +368,16 @@ async def main() -> None:
         ...  # log in, then read telemetry or send commands
 ```
 
-- `country` is the sales country sent as `selectcountry` and used as the default `salesCountry` in
-  the login flows.
-- `environment` selects the regional gateway set (`prod_eu` for Europe, `preprod_eu` for its
-  preproduction UAT hosts; see [Environments](../reference/api.md#2-environments)).
+- `country` is the sales country; the APK profile sends it as `selectcountry` and the v1 password
+  fallback also uses it as `salesCountry`.
+- `environment` selects the regional gateway set (`prod_eu` for Europe, `preprod_eu` for the
+  preproduction UAT hosts, `asia` for Asia/Pacific; the Asia CA host is inferred and unverified);
+  see [Environments](../reference/api.md#2-environments).
 - `device_id` is a persistent client fingerprint. When you omit it, the SDK generates a random one;
   persist it and reuse it across restarts so the account sees a stable device.
-- `x-os-version` is sent by parity with the verified Changan flow (*unverified*: the Mazda DEX has
-  no literal for it). Every other header carries the declared app identity documented in the
-  [request headers section](../reference/api.md#4-request-headers).
+- `x-os-version` is sent only by the `apk` profile, by parity with the verified Changan flow
+  (*unverified*: the Mazda DEX has no literal for it). Every request carries the declared app
+  identity documented in the [request headers section](../reference/api.md#4-request-headers).
 
 ## 2. Log in with an email code
 
@@ -398,23 +408,42 @@ gateway wait when it is known.
 ## 3. The `/v2` route variants
 
 Both login endpoints exist in the app in a base form and a `/v2` form (`email-code-in/v2`,
-`email-pass-in/v2`). Pass `use_v2=True` to select the newer route; the request body is the same in
-both variants. Which variant the gateway prefers has not been verified with a real account
+`email-pass-in/v2`). The password login uses `/v2` by default; the email-code login keeps the v1
+route unless `use_v2=True` is passed. The bodies differ: the password `/v2` body sends `loginTime`
+and no `salesCountry`, while the v1 body sends `salesCountry` and no `loginTime`
 ([reference](../reference/api.md#55-the-v2-route-variants)).
 
-## 4. Log in with a password (unverified)
+## 4. Log in with a password
 
-`login_with_email_password(email, password)` calls the route recovered from the app
-(`LoginApi.emailLoginByPwd`). The app method body is VMP-extracted, so the field names are modelled
-on the email-code flow and are **not verified** against live traffic; the verification-code flow is
-the documented path.
+`login_with_email_password(email, password)` uses the app's `/v2` route by default. The v2 body
+follows the third-party live evidence (`{loginTime, email, password, pubKey}`); pass
+`use_v2=False` for the v1 fallback (`{salesCountry, email, password, pubKey}`). Our own live
+capture is still pending.
 
 ```python
 token = await client.login_with_email_password("you@example.com", "test-password")
 ```
 
 Both the email and the password are RSA-encrypted before they leave the process
-([reference](../reference/api.md#54-password-login-unverified)).
+([reference](../reference/api.md#54-password-login)).
+
+### 4.1 New-device email verification
+
+When the gateway does not trust the `deviceid` yet, the login result carries
+`token.email_verify = True`. The SDK does not send the device code on its own: request it, ask the
+user for it and confirm it before reading vehicles.
+
+```python
+token = await client.login_with_email_password(email, password)
+if token.email_verify:
+    await client.request_device_code(email)
+    code = input("Verification code received by email: ").strip()
+    await client.verify_device_code(email, code)
+```
+
+`verify_device_code` clears `client.email_verify`. The endpoints are
+`cma-app-user/api/send-email/device-login/send` and `cma-app-user/api/login-device/email-verify`
+([reference](../reference/api.md#541-new-device-email-verification)).
 
 ## 5. The signing keypair
 
@@ -686,7 +715,7 @@ Four ingredients, in this order:
 | Login private key (`client.private_key_pem`) | The login keypair (see the [authentication guide](authentication.md#5-the-signing-keypair)) | `MazdaCommandNotReady` |
 | Remote-control PIN (`client.control_pin`) | Created with the account in the official app | `MazdaCommandNotReady` on PIN-gated commands |
 | Control token (`rc_token`) | Exchanged automatically from the PIN when a PIN-gated command runs | `MazdaCommandNotReady` when there is neither a token nor a PIN |
-| Serial number | Fetched and decrypted by the SDK per command family (`1` or `2`) | `MazdaCommandAuthError` when it cannot be fetched or decrypted |
+| Serial number | Fetched and decrypted by the SDK per command family (`1`, `2` or `5` for heating plans) | `MazdaCommandAuthError` when it cannot be fetched or decrypted |
 
 Every command returns a **`commandId` string**; the vehicle executes asynchronously and the result
 is polled (see [step 4](#4-poll-the-result)).
@@ -710,7 +739,15 @@ status = await client.get_security_code_status()   # retryQuantity and PIN state
 await client.check_control_code("000000")           # stores and returns the rc_token
 ```
 
+Or supply the PIN for a single door command, which forces a fresh exchange and never reuses a token
+obtained with another PIN:
+
+```python
+await client.control_doors(vehicle_id, True, pin="654321")
+```
+
 - No remaining attempts (`retryQuantity <= 0`) ⇒ `MazdaRateLimitError`, and no exchange is attempted.
+- Wrong PIN ⇒ `MazdaPinError` with `attempts_left` when the status reported it.
 - Expired (`HW_1_1_01_073`) or not-set (`HW_1_1_01_074`) PIN ⇒ `MazdaCommandAuthError`; create or
   reset the PIN in the Mazda app with the same account.
 - A response without an `rcToken` ⇒ `MazdaCommandAuthError`.
@@ -730,11 +767,11 @@ send `rcToken`, "Optional" the families whose `require_rc_token` defaults to `Fa
 
 | Family | Method and defaults | PIN |
 | --- | --- | --- |
-| Climate | `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=30, wind_mode=1)` | No |
+| Climate | `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=15, wind_mode=None)` | No |
 | Climate | `control_defrost(vehicle_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
 | Refresh | `control_condition_inquiry(vehicle_id)` | No |
 | Locks | `control_doors(vehicle_id, open_value)` | **Yes** |
-| Locks | `control_windows(vehicle_id, open_value, open_type=10)` | **Yes** |
+| Locks | `control_windows(vehicle_id, open_value, open_type=None)` | **Yes** |
 | Locks | `control_trunk(vehicle_id, open_value)` | **Yes** |
 | Lights and horn | `control_flashing_honking(vehicle_id, action_type)` | No |
 | Seats and wheel | `control_seats_heat(vehicle_id, master_switch=None, master_level=None, copilot_switch=None, copilot_level=None, serial_type="1", require_rc_token=False)` | Optional |
@@ -750,21 +787,27 @@ send `rcToken`, "Optional" the families whose `require_rc_token` defaults to `Fa
 | Departure plans | `control_departure_plan_delete(vehicle_id, plan_id, serial_type="1", require_rc_token=False)` | Optional |
 | Departure plans | `control_departure_plan_validity(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
 | Departure plans | `control_departure_plan_enabled(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_remove(vehicle_id, plan_id, serial_type="2", require_rc_token=False)` | Optional |
-| Heating plans | `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="2", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_remove(vehicle_id, plan_id, serial_type="5", require_rc_token=False)` | Optional |
+| Heating plans | `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="5", require_rc_token=False)` | Optional |
 | Vehicle | `control_fota_plan(vehicle_id, appointment, timestamp, serial_type="1", require_rc_token=False)` | Optional |
 
 Details that matter:
 
 - `control_air_conditioner` takes the target temperature in degrees Celsius and converts it to the
-  app's tenths-of-degree wire value; `run_time` is in minutes.
+  app's tenths-of-degree wire value; `run_time` is in minutes. The live-tested default is 15
+  minutes without `windMode`; pass `run_time=30, wind_mode=1` for the APK shape.
+- `control_windows` omits `openType` by default because the third-party live report says a European
+  6e rejects opening with `openType: 10`; pass `open_type=10` only for an A/B test.
 - Flash and horn codes are the `FLASH_HONK_*` constants exported by the package:
   `FLASH_HONK_OFF = 0`, `FLASH_HONK_FLASH = 1`, `FLASH_HONK_BEE = 2`,
   `FLASH_HONK_FLASH_BEE = 3`.
 - Seat commands serialize only the positions you pass; turning a seat off sends `switch: 0`
   without a level because a zero level is rejected by the gateway (`COMMON_1_1_01_005`).
+- The battery heating-plan family uses serial type `5` by default; the third-party report covers
+  `update-plan` and `plan-availability`, and extending it to the whole family is our parity
+  decision (see `docs/mazda-api.md` §9). The charge-plan family keeps `2`.
 - `planId` is a string for the charge and heating-plan families and an integer for the departure
   family, matching the app payloads.
 - The optional families accept `serial_type` and `require_rc_token` overrides; the defaults come
@@ -772,6 +815,11 @@ Details that matter:
 - The body never carries `rcToken` for the non-PIN families even when a cached token exists,
   because the gateway rejects it there (`COMMON_1_1_01_008` on the shared Changan backend, pending
   Mazda confirmation).
+- `send_raw_command(vehicle_id, control, params, *, needs_pin=True, wait=True, timeout=30.0, interval=1.0)` is the diagnostics
+  escape hatch: it validates that `control` stays inside the `control/*` family, sends it through
+  the same signing flow and returns a `RawCommandResult` (`command_id` plus the polled
+  `CommandResult`). It raises `MazdaAPIError` when the command does not confirm before `timeout`.
+  It is meant for live verification, not for routine automations.
 
 ## 4. Poll the result
 
@@ -1211,13 +1259,16 @@ app's `MazdaEnvBean`:
 | --- | --- | --- | --- | --- | --- |
 | `prod_eu` (default) | Europe | `https://cma-m.iov.changanauto.com.de` | `https://ca-m.iov.changanauto.com.de` | `com.cma.mazda.eu` | `/cma-app-gw` |
 | `preprod_eu` | Europe preproduction | `https://cma-m-uat.iov.changanauto.com.de` | `https://ca-m-uat.iov.changanauto.com.de` | `com.cma.mazda.eu` | `/cma-app-gw` |
+| `asia` | Asia/Pacific | `https://cma.iov.changanauto.sg` | `https://ca-m.iov.changanauto.sg` | `com.cma.mazda.sg` | `/cma-app-gw` |
 
-The app also defines `prod_g_new` and `preprod_g_new` (ASEAN, `com.cma.mazda.sg`); they are not
-implemented in the SDK. An unknown identifier raises `ValueError` listing the supported values.
+The Asia/Pacific hosts and `com.cma.mazda.sg` app id come from the APK ASEAN environment; the
+REST host is confirmed by the live community integration and the CA host is not verified live yet.
+An unknown identifier raises `ValueError` listing the supported values.
 
-The `appversion` value is not part of the environment: it is the client option `app_version`,
-default `V1.2.0`, the value recovered for the EU production app. `base_url` and `ca_base_url`
-override the hosts individually (diagnostics or tests); trailing slashes are stripped. Every
+The default client profile is the live-tested reference one (`cma`, `V1.2.3`, iOS headers). The
+`apk` profile keeps `V1.2.0`, `com.cma.mazda.eu` and the Android headers. `base_url` and
+`ca_base_url` override the hosts individually (diagnostics or tests); trailing slashes are
+stripped. Every
 endpoint constant in `endpoints.py` already includes the full `/cma-app-gw/...` or
 `/user-apigw/...` path, so the final URL is `base_url + path`.
 
@@ -1227,10 +1278,11 @@ endpoint constant in `endpoints.py` already includes the full `/cma-app-gw/...` 
 MazdaClient(
     country="GB",
     language="en_US",
-    app_version="V1.2.0",
-    app_type="Android",
-    device_type="samsung",
-    os_version="9",
+    client_profile="reference",
+    app_version=None,
+    app_type=None,
+    device_type=None,
+    os_version=None,
     tsp_token_source="access",
     environment="prod_eu",
     mqtt_config_fallback=True,
@@ -1250,17 +1302,22 @@ MazdaClient(
     enable_api_logging=False,
     signing_policy="app",
     httpx_client=None,
+    device_name="Mazda SDK",
+    device_model=None,
+    app_id=None,
+    user_agent=None,
 )
 ```
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `country` | `"GB"` | Sales country sent as `selectcountry` and used as the default `salesCountry` in the login flows. |
+| `country` | `"GB"` | Sales country; the APK profile sends it as `selectcountry` and the v1 login fallback uses it as `salesCountry`. |
 | `language` | `"en_US"` | Sent as `language` and `accept-language`. |
-| `app_version` | `"V1.2.0"` | Sent as `appversion`. |
-| `app_type` | `"Android"` | Sent as `apptype`. |
-| `device_type` | `"samsung"` | Sent as `devicetype`. |
-| `os_version` | `"9"` | Sent as `x-os-version` (*unverified*: no literal in the Mazda DEX; sent by parity with the verified Changan flow). |
+| `client_profile` | `"reference"` | `reference` uses `cma`, `V1.2.3`, iOS headers and the reference user agent; `apk` uses the APK-derived Android profile. |
+| `app_version` | profile default | Sent as `appversion`; `V1.2.3` for the reference profile, `V1.2.0` for `apk`. |
+| `app_type` | profile default | Sent as `apptype`; `IOS` or `Android`. |
+| `device_type` | profile default | Sent as `devicetype`; `iPhone` or `samsung`. |
+| `os_version` | profile default | Sent as `x-os-version` only by the `apk` profile. |
 | `tsp_token_source` | `"access"` | Which session value is sent as `X-Tsp-User-Token`/`X-VCS-User-Token`: `access`, `cac`, `cac_user_id` or `ca_user_id`; any other value falls back to the access token. Diagnostic only. |
 | `environment` | `"prod_eu"` | Regional gateway set (see [Environments](#2-environments)). |
 | `mqtt_config_fallback` | `True` | Allow the `appGetCarConfFunc` fallback when `getConnConf` fails (see [CA and MQTT bootstrap](#10-ca-and-mqtt-bootstrap)). |
@@ -1278,6 +1335,10 @@ MazdaClient(
 | `enable_api_logging` | `False` | Log redacted requests and responses at `WARNING` level. |
 | `signing_policy` | `"app"` | `app` or `legacy`; see [Signature construction](#113-signature-construction). An unknown value raises `ValueError`. |
 | `httpx_client` | `None` | Inject an `httpx.AsyncClient`; the SDK uses it as-is and never closes it. |
+| `device_name` | `"Mazda SDK"` | Sent as `deviceName` in the new-device email verification flow. |
+| `device_model` | `None` | Sent as `deviceModel`; defaults to `device_name` when omitted. |
+| `app_id` | profile default | Overrides `appid`; `cma` for the reference profile, the environment app id for `apk`. |
+| `user_agent` | profile default | Overrides the `user-agent` header for an A/B test. |
 
 The managed HTTP client is created lazily on the first request, outside the event loop, under an
 internal lock. `close()` tolerates a client that was never created and is a no-op for an injected
@@ -1296,16 +1357,16 @@ Every request carries the declared app identity:
 
 | Header | Value |
 | --- | --- |
-| `appid` | Environment `app_id` (`com.cma.mazda.eu`) |
-| `appversion` | `app_version` (`V1.2.0`) |
-| `apptype` | `app_type` (`Android`) |
-| `devicetype` | `device_type` (`samsung`) |
+| `appid` | `cma` for the reference profile, environment `app_id` for `apk` |
+| `appversion` | `V1.2.3` for the reference profile, `V1.2.0` for `apk` |
+| `apptype` | `IOS` for the reference profile, `Android` for `apk` |
+| `devicetype` | `iPhone` for the reference profile, `samsung` for `apk` |
 | `deviceid` | `device_id` |
-| `selectcountry` | `country` |
+| `selectcountry` | `country` (APK profile only) |
 | `language` / `accept-language` | `language` |
-| `x-os-version` | `os_version` (`9` by default) |
+| `x-os-version` | `os_version` (APK profile only) |
 | `content-type` | `application/json; charset=UTF-8` |
-| `user-agent` | `okhttp/4.12.0` |
+| `user-agent` | reference Alamofire agent or `okhttp/4.12.0` |
 
 With a session (`access_token` set), authenticated requests add:
 
@@ -1316,7 +1377,8 @@ With a session (`access_token` set), authenticated requests add:
 
 The exported Mazda app does **not** carry `X-Tsp-Timestamp`, `X-VCS-Timestamp`, `X-VCS-Nonce`,
 `X-Pkg-Id` or `X-VCS-Hu-Token`, and the client never sends them. `x-os-version` has no literal in
-the Mazda DEX either: it is sent by parity with the verified Changan flow (*unverified*).
+the Mazda DEX either: the APK profile sends it by parity with the verified Changan flow
+(*unverified*).
 
 ## 5. Authentication
 
@@ -1369,25 +1431,49 @@ Optional `sales_country` and `pub_key` arguments override the client `country` a
 keypair for that login. `salesCountry` is not a literal in the Mazda DEX, so the key is
 *unverified*.
 
-### 5.4 Password login (unverified)
+### 5.4 Password login
 
-`login_with_email_password(email, password, ...)` calls the route recovered from the app
-(`LoginApi.emailLoginByPwd`). The app method body is VMP-extracted, so the request field names are
-modelled on the sibling verification-code flow and have **not been verified against live
-traffic**:
+`login_with_email_password(email, password, ...)` uses the app's `/v2` route by default. The
+third-party live evidence (`docs/mazda-api.md` §9) sends `{loginTime, email, password, pubKey}`;
+the v1 fallback (`use_v2=False`) keeps `{salesCountry, email, password, pubKey}`. Both encrypt the
+email and password:
 
 | Operation | Path | Body |
 | --- | --- | --- |
-| Password login | `/cma-app-gw/cma-app-auth/api/login/email-pass-in[/v2]` | `{salesCountry, email, password, pubKey}` (`email` and `password` encrypted) |
+| Password login (v2, default) | `/cma-app-gw/cma-app-auth/api/login/email-pass-in/v2` | `{loginTime, email, password, pubKey}` |
+| Password login (v1 fallback) | `/cma-app-gw/cma-app-auth/api/login/email-pass-in` | `{salesCountry, email, password, pubKey}` |
 
-The verification-code flow remains the documented path; the password flow is what the runnable
-examples use.
+The APK body was VMP-extracted; the v2 shape follows the third-party live report and is still
+pending our own live capture. The verification-code flow remains available as the alternative.
+
+### 5.4.1 New-device email verification
+
+When the login response carries `emailVerify: true`, the device is unknown. The SDK exposes the
+pending state as `AuthToken.email_verify` / `client.email_verify` and provides two methods:
+
+| Operation | Path | Body |
+| --- | --- | --- |
+| Send device code | `/cma-app-gw/cma-app-user/api/send-email/device-login/send` | `{email, deviceName, loginTime, type:"1"}` |
+| Verify device code | `/cma-app-gw/cma-app-user/api/login-device/email-verify` | `{authCode, email, deviceName, deviceModel, lastLoginTime, type:"3"}` |
+
+`deviceName` comes from `device_name` and `deviceModel` from `device_model` (falling back to
+`device_name`).
+
+```python
+token = await client.login_with_email_password(email, password)
+if token.email_verify:
+    await client.request_device_code(email)
+    code = input("Verification code: ").strip()
+    await client.verify_device_code(email, code)
+```
 
 ### 5.5 The `/v2` route variants
 
 Both login endpoints exist in the app in a base form and a `/v2` form (`email-code-in/v2`,
-`email-pass-in/v2`). `use_v2=True` selects the `/v2` route; the request body is the same in both
-variants. Which variant the gateway prefers has not been verified with a real account.
+`email-pass-in/v2`). The password login uses `/v2` by default; the email-code login keeps the v1
+route unless `use_v2=True` is passed. For the password login, v2 sends `loginTime` and no `salesCountry`, while v1 sends
+`salesCountry`; the email-code login keeps `salesCountry` on both routes. Our own live capture is
+still pending.
 
 ### 5.6 Session and tokens
 
@@ -1402,6 +1488,7 @@ A successful login or refresh stores the account tokens on the client and return
 | `client.user_id` | `userId` | `user_id` | Account user id (required by the MQTT bootstrap) |
 | `client.ca_user_id` | `caUserId` | `ca_user_id` | CA user id |
 | `client.cac_user_id` | `cacUserId` | `cac_user_id` | CAC user id |
+| `client.email_verify` | `emailVerify` | `email_verify` | Pending new-device verification; request and confirm the code before normal use |
 
 `client.access_token_expires_at` is the `exp` claim of the access token when it is a JWT
 (`AuthToken.expires_in` stays `None`; the app's response also carries `hwId`, `controlToken` and
@@ -1499,26 +1586,26 @@ Mapping:
 | `vehicleStatus.connectStatus` | Cloud connection (`== 1`); absent stays unknown | `connected` |
 | `vehicleStatus.steeringWheelHeater` | Steering wheel heater (`!= 0`); absent stays unknown | `climate.steering_wheel_heater_on` |
 | `vehicleStatus.steeringWheelHeaterLevel` | Heater level; absent stays unknown | `climate.steering_wheel_heater_level` |
-| `charge.chargeStatus` | Raw charging state (`0`-`5`), kept as a string in the model | `battery.charging_status` |
-| `charge.chargeStatus` / `charge.chargeConStatus` | State `0` means no gun; states `1`-`5` mean connected; otherwise the conservative raw-code fallback (`0`/`1` not connected, higher values connected) | `battery.charger_connected` |
+| `charge.chargeStatus` | Raw charging state; MQTT keeps the CMA `0`-`5` enum, REST accepts the reference `0/4/6/7` states, both kept as a string | `battery.charging_status` |
+| `charge.chargeStatus` / `charge.chargeConStatus` | MQTT: `0` no gun, `1`-`5` connected. REST: `0` no gun, `4/6/7` connected. Otherwise the raw gun codes decide | `battery.charger_connected` |
 | `charge.acChargeGunConnectStatus` | AC gun state (tri-state) | `battery.ac_gun_connected` |
 | `charge.dcChargeGunConnectStatus` | DC gun state (tri-state) | `battery.dc_gun_connected` |
 | `charge.chargeCurrent` / `acChargeCurrent` / `dcChargeCurrent` | Charging currents (A), magnitude when `abs(value) <= 600 A`; `2538`/`-2538` dropped | `battery.charge_current_a` / `ac_charge_current_a` / `dc_charge_current_a` |
 | `charge.remainChargeTime` | Remaining minutes; `8191` = no estimate | `battery.remaining_charge_time_min` (`8191` becomes `None`) |
 | `charge.maxSocPercent` | Charge limit (%) | `battery.charge_limit_percent` |
-| `charge.chargePlanList[0]` | `isValid` (preferred), else `startSwitch == 1 and endSwitch == 1` | `battery.charge_schedule_enabled` |
-| `charge.chargePlanList[0]` | `startTime`, `endTime`, `planId`, `planType`, `timeFormat`, `timeZone` | `battery.charge_schedule_start` / `charge_schedule_end` and `charge_plan_id` / `charge_plan_type` / `charge_plan_time_format` / `charge_plan_time_zone` |
+| First `charge.chargePlanList` entry whose `planType` is not `0` | `isValid` (preferred), else `startSwitch == 1 and endSwitch == 1` | `battery.charge_schedule_enabled` |
+| First `charge.chargePlanList` entry whose `planType` is not `0` | `startTime`, `endTime`, `planId`, `planType`, `timeFormat`, `timeZone`, `endSwitch` | `battery.charge_schedule_start` / `charge_schedule_end`, the `charge_plan_*` fields and `charge_schedule_end_switch` |
 | `fuel.leftPercent` | Fuel level (%) | `fuel.level_percent` |
 | `fuel.leftVolume` / `tankVolume` | Fuel volume / tank capacity (L) | `fuel.volume_l` / `fuel.tank_capacity_l` |
 | `fuel.temperature` | Fuel temperature (C) | `fuel.temperature_c` |
 | `fuel.remainingRange`, then `fuelWltcRemainingMileage` / `fuelNedcRemainingMileage` / `fuelCltcRemainingMileage` / `fuelSumRemainingMileage` | Fuel range (km), the MQTT name first, then WLTC preferred | `fuel.remaining_range_km` |
 | `door.doors[0..3]` | Driver, passenger, rear left, rear right | `doors.driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` |
 | `door.trunk` / `door.hood` | Boot / hood | `doors.trunk_open` / `doors.hood_open` |
-| `door.driverLock` / `passengerLock` | `0` = locked | `doors.locked` (driver preferred, else passenger, else `True`) and `doors.driver_locked` / `passenger_locked` |
-| `window.windows[0..3]` | Front left, front right, rear left, rear right | `windows.front_left_open`, `front_right_open`, `rear_left_open`, `rear_right_open` |
+| `door.driverLock` / `passengerLock` | `0` = locked | `doors.locked` (driver preferred, else passenger, else `None`/unknown) and `doors.driver_locked` / `passenger_locked` |
+| `window.windows[0..3]` | Rear left, rear right, front left, front right (the third-party live report's order) | `windows.rear_left_open`, `rear_right_open`, `front_left_open`, `front_right_open` |
 | `seat.leftFront` / `rightFront` | `heatStatus` (else `level`), `ventStatus` | `seats.front_left` / `front_right` |
 | `seat.leftBack` / `rightBack` | Same rule | `seats.rear_left` / `rear_right` |
-| `tire.leftFront`, `rightFront`, `leftBack`, `rightBack` | `pressure` (kPa), `temperature`, `alarm`/`status` | `tires.*` (`pressure_bar` = kPa / 100) |
+| `tire.leftFront`, `rightFront`, `leftBack`, `rightBack` | `pressure` (kPa), `temperature`, `alarm`/`status` (either truthy sets the alarm) | `tires.*` (`pressure_bar` = kPa / 100) |
 | `hvac.acStatus` | AC (`!= 0` on; absent stays unknown) | `climate.power_on` |
 | `hvac.remoteTemp` | Target temperature (tenths of degree) | `climate.target_temperature_c` |
 | `hvac.insideTemp` / `outsideTemp` | Cabin / outside temperature (tenths) | `climate.inside_temperature_c` / `outside_temperature_c` |
@@ -1529,15 +1616,18 @@ Mapping:
 
 Notes:
 
-- Missing groups default to `None`, `False` or `0`; no error is raised, so a partial payload is a
-  valid snapshot.
+- Missing door, window, lamp, lock, charger and tire-alarm fields stay `None`/unknown; a reported
+  zero remains an explicit false. No error is raised, so a partial payload is a valid snapshot.
+- REST `chargeStatus` uses the reference's `0/4/6/7` labels (not charging/completed/charging/paused);
+  MQTT `ChrgSts` keeps the CMA `0`-`5` labels and only `3`/`4` count as charging. The raw value stays
+  in `battery.charging_status`.
 - Charge-plan status: the live 6e toggles the schedule through `charge/validity` while the
   switch pair stays at `1`, so the SDK prefers `isValid` when present and falls back to
   `startSwitch == 1 and endSwitch == 1`.
-- A charging gun state is "connected" when the app reports anything above `1`; `0` and `1` mean
-  not connected (observed on a parked car reporting `0` with nothing plugged in). With a
-  recognized `chargeStatus`, the state decides: `0` no gun, `1`/`3` AC, `2`/`4` DC and `5` cable
-  connected but not charging.
+- MQTT `ChrgSts` states `1`/`3` mean AC, `2`/`4` DC and `5` cable connected but not charging;
+  state `0` means no gun. On REST, state `0` means no gun and `4/6/7` mean connected; the raw gun
+  fields identify the AC/DC side. A raw gun code above `1` means connected (observed on a parked
+  car reporting `0` with nothing plugged in).
 - Seat heating and ventilation levels are exposed as `0-3` when reported; the MQTT heat field
   keeps the app's `0-6` scale and is halved, while out-of-range or missing levels are `None`
   instead of a made-up zero.
@@ -1632,11 +1722,13 @@ that is polled through the command-result endpoint.
 
 - `private_key_pem`: signs the payload (`MazdaCommandNotReady` otherwise).
 - `control_pin`: the account PIN, stored on the client (`client.control_pin = "000000"`), used to
-  obtain an `rc_token` automatically when a PIN-gated command runs.
+  obtain an `rc_token` automatically when a PIN-gated command runs. The door command also accepts a
+  per-call `pin` override for a Home Assistant lock that asks for the code on demand.
 - `rc_token`: required by the PIN-gated commands (doors, windows, trunk). Obtained once with the
-  control PIN and cached; the server rejects it only when a command reuses it, at which point the
-  SDK re-exchanges the PIN and retries once.
-- Serial number: fetched per command family (`type: "1"` or `"2"`) with `serial-no/get` and
+  control PIN and cached; a per-call PIN forces a fresh exchange instead of reusing the cache. The
+  server rejects a stale token only when a command reuses it, at which point the SDK re-exchanges
+  the stored PIN and retries once.
+- Serial number: fetched per command family (`type: "1"`, `"2"` or `"5"` for heating plans) with `serial-no/get` and
   decrypted with the login private key; it travels in the signed body as `seriralNo` (the
   gateway's spelling).
 
@@ -1648,12 +1740,18 @@ that is polled through the command-result endpoint.
 | `await client.check_control_code(control_pin)` | Encrypts the PIN (`safeCode`), exchanges it for `rcToken`, stores it in `client.rc_token` and returns it |
 
 When `get-status` reports a `retryQuantity` of `0` or less, `MazdaRateLimitError` is raised and no
-exchange is attempted. A response without an `rcToken` raises `MazdaCommandAuthError`. The
+exchange is attempted. A rejected PIN raises `MazdaPinError` with `attempts_left` derived from the
+status; a response without an `rcToken` raises `MazdaCommandAuthError`. The
 gateway errors `HW_1_1_01_073` (expired) and `HW_1_1_01_074` (not set) raise
 `MazdaCommandAuthError` with guidance to set or reset the PIN in the Mazda app, and
 `HW_1_1_01_047` raises `MazdaRateLimitError` after too many failed attempts.
 `check_control_code` exchanges the PIN it is given and stores only the returned `rcToken`; it does
 not persist the PIN, so set `client.control_pin` for the automatic exchange inside commands.
+
+```python
+# Per-call PIN for the door command
+await client.control_doors(vehicle_id, True, pin="654321")
+```
 
 ### 11.3 Signature construction
 
@@ -1673,7 +1771,7 @@ not persist the PIN, so set `client.control_pin` for the automatic exchange insi
 Example canonical string for the air conditioner with the `app` policy and serial number `SN123`:
 
 ```
-enabled=true&runTime=30&seriralNo=SN123&targetTemp=220&vehicleId=CAR_ID&windMode=1
+enabled=true&runTime=15&seriralNo=SN123&targetTemp=220&vehicleId=CAR_ID
 ```
 
 The command body carries `seriralNo`, `vehicleId`, the command-specific keys, optionally
@@ -1691,10 +1789,10 @@ method returns the `commandId` string.
 
 | Method | Endpoint | Payload | PIN | `serial_type` |
 | --- | --- | --- | --- | --- |
-| `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=30, wind_mode=1)` | `/control/air-conditioner` | `command="air"`, `enabled`, `runTime`, `targetTemp` (tenths), `windMode` | No | `1` |
+| `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=15, wind_mode=None)` | `/control/air-conditioner` | `command="air"`, `enabled`, `runTime`, `targetTemp` (tenths), `windMode` only when passed | No | `1` |
 | `control_condition_inquiry(vehicle_id)` | `/control/condition-inquiry` | `command="COMMAND_GET_NEW_CONDITION"` | No | `1` |
-| `control_doors(vehicle_id, open_value)` | `/control/doors` | `command="lock"`, `open` (`True` unlocks) | Yes | `1` |
-| `control_windows(vehicle_id, open_value, open_type=10)` | `/control/windows` | `command="window"`, `open`, `openType` | Yes | `1` |
+| `control_doors(vehicle_id, open_value, pin=None)` | `/control/doors` | `command="lock"`, `open` (`True` unlocks); `pin` overrides the stored PIN | Yes | `1` |
+| `control_windows(vehicle_id, open_value, open_type=None)` | `/control/windows` | `command="window"`, `open`, `openType` only when passed | Yes | `1` |
 | `control_trunk(vehicle_id, open_value)` | `/control/trunk` | `command="trunk"`, `open` | Yes | `1` |
 | `control_charge_limit(vehicle_id, percentage)` | `/charge/percentage` | `command="charge_max"`, `chargePercentageMax` | No | `2` |
 | `control_charge_schedule(vehicle_id, plan_id, start_time, end_time, enabled, plan_type=1, time_format=1, time_zone="GMT+08:00")` | `/charge/modify-plan` | `command="modify-plan"`, `planId`, `startTime`, `endTime`, `endSwitch` (`1`/`0`), `planType`, `timeFormat`, `timeZone` | No | `2` |
@@ -1711,10 +1809,10 @@ method returns the `commandId` string.
 | `control_departure_plan_delete(vehicle_id, plan_id, serial_type="1", require_rc_token=False)` | `/departure-plans/delete` | `command="COMMAND_TRAVELPLAN_DELETE"`, `planId` | Optional | `1` |
 | `control_departure_plan_validity(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | `/departure-plans/validity` | `command="COMMAND_TRAVELPLAN_MODIFY_VALIDITY"`, `planId`, `enabled` | Optional | `1` |
 | `control_departure_plan_enabled(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | `/departure-plans/enabled` | `command="COMMAND_TRAVELPLAN_STARTSTOPPINGPLANNOW"`, `planId`, `enabled` | Optional | `1` |
-| `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | `/heating-plans/add-plan` | `command="COMMAND_HEATING_PLANS_ADD"`, `endData`, `planType` | Optional | `2` |
-| `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | `/heating-plans/update-plan` | `command="COMMAND_HEATING_PLANS_UPDATE"`, `endData`, `planId`, `planType` | Optional | `2` |
-| `control_heating_plan_remove(vehicle_id, plan_id, serial_type="2", require_rc_token=False)` | `/heating-plans/remove` | `command="COMMAND_HEATING_PLANS_DELETE"`, `planId` | Optional | `2` |
-| `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="2", require_rc_token=False)` | `/heating-plans/plan-availability` | `command="COMMAND_HEATING_PLANS_AVAILABILITY"`, `enabled`, `planId` | Optional | `2` |
+| `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | `/heating-plans/add-plan` | `command="COMMAND_HEATING_PLANS_ADD"`, `endData`, `planType` | Optional | `5` |
+| `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | `/heating-plans/update-plan` | `command="COMMAND_HEATING_PLANS_UPDATE"`, `endData`, `planId`, `planType` | Optional | `5` |
+| `control_heating_plan_remove(vehicle_id, plan_id, serial_type="5", require_rc_token=False)` | `/heating-plans/remove` | `command="COMMAND_HEATING_PLANS_DELETE"`, `planId` | Optional | `5` |
+| `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="5", require_rc_token=False)` | `/heating-plans/plan-availability` | `command="COMMAND_HEATING_PLANS_AVAILABILITY"`, `enabled`, `planId` | Optional | `5` |
 | `control_fota_plan(vehicle_id, appointment, timestamp, serial_type="1", require_rc_token=False)` | `/control/fota-plan` | `command="COMMAND_APPOINT_UPGRADE"`, `appointment`, `timestamp` | Optional | `1` |
 
 All paths are relative to `/cma-app-gw/cma-app-car-control/api`. Flash/horn action codes:
@@ -1723,10 +1821,10 @@ All paths are relative to `/cma-app-gw/cma-app-car-control/api`. Flash/horn acti
 
 Seat commands serialize only the provided positions (the app omits null fields). Turning a seat
 off sends `switch: 0` without a level, because a zero level is rejected with
-`COMMON_1_1_01_005`. The heating-plan family defaults to the charge serial type `"2"`; the app
-caller is VMP-extracted, so it stays parameterised until a live check confirms it. `planId` is a
-string for the charge and heating families and an integer for the departure family, matching the
-app payloads.
+`COMMON_1_1_01_005`. The heating-plan family defaults to the heating serial type `"5"`; the
+third-party report covers `update-plan`/`plan-availability`, and the family-wide default is our
+parity decision. It stays parameterised for A/B validation. `planId` is a string for the charge and
+heating families and an integer for the departure family, matching the app payloads.
 
 ## 12. Command results
 
@@ -1754,8 +1852,8 @@ an id.
 All errors derive from `MazdaError`, so a single `except` can cover the SDK.
 `MazdaRateLimitError` extends `MazdaAPIError`, and `MazdaCommandAuthError` and
 `MazdaCommandNotReady` extend `MazdaAuthError`, so existing `except MazdaAPIError` /
-`except MazdaAuthError` clauses keep working. Error messages include the gateway code when one is
-available.
+`except MazdaAuthError` clauses keep working. `MazdaPinError` extends `MazdaCommandAuthError` and
+carries the remaining attempts. Error messages include the gateway code when one is available.
 
 | Situation | Exception |
 | --- | --- |
@@ -1769,6 +1867,7 @@ available.
 | `success: false` with `COMMON_1_1_01_001` on `/serial-no/get`, or a serial number that cannot be decrypted | `MazdaCommandAuthError` |
 | `check-code` response without an `rcToken` | `MazdaCommandAuthError` |
 | `get-status` with `retryQuantity <= 0` | `MazdaRateLimitError` |
+| `check-code` rejects the PIN | `MazdaPinError` with `attempts_left` when the status reports it |
 | Signed command without a login private key, or a PIN-gated command without a PIN or token | `MazdaCommandNotReady` |
 | Any other `success: false` code | `MazdaAPIError` (with `code`) |
 | Non-2xx HTTP status without `success: false` | `MazdaAPIError` (with `status_code` and `code`) |
@@ -1808,8 +1907,10 @@ Authentication and session:
 | `set_login_keypair(private_key_pem, public_key=None)` | Restore a persisted keypair; returns the resolved public key |
 | `encrypt_request_value(value)` | Static: RSA-encrypt a sensitive value |
 | `request_email_code(email)` | Send an email verification code |
+| `request_device_code(email)` | Send the new-device email verification code |
+| `verify_device_code(email, code, device_model=None)` | Confirm the new-device code and clear `email_verify` |
 | `login_with_email_code(email, code, sales_country=None, pub_key=None, use_v2=False)` | Email-code login; returns `AuthToken` |
-| `login_with_email_password(email, password, sales_country=None, pub_key=None, use_v2=False)` | Email/password login (unverified body) |
+| `login_with_email_password(email, password, sales_country=None, pub_key=None, use_v2=True)` | Email/password login; v2 default, v1 fallback |
 | `logout()` | Clear the session (unverified remote call) |
 | `access_token_expires_soon(margin_seconds=300)` | JWT expiry check |
 | `refresh_tokens(force=False)` | Refresh the session tokens (throttled, single-flight) |
@@ -1822,6 +1923,7 @@ Vehicles, telemetry and plans:
 | `get_vehicle_capabilities(vehicle_id, vin=None)` | Function configuration or `None` |
 | `get_departure_plans(vehicle_id)` | Raw departure-plan entries |
 | `get_heating_plans(vehicle_id)` | Raw battery heating-plan entries |
+| `get_battery_preheat_plan(vehicle_id)` | Typed `BatteryPreheatPlan` for `planType` 0, or `None` |
 | `get_vehicle_condition(vehicle_id, vin=None)` | Full REST condition snapshot |
 | `parse_condition(raw, vehicle_id, vin=None)` | Map a raw condition payload into `VehicleCondition` |
 
@@ -1843,10 +1945,10 @@ Commands and results:
 | `decrypt_serial_no(serial_data)` | Decrypt the serial with the login private key |
 | `get_security_code_status()` | Control PIN state (`retryQuantity`) |
 | `check_control_code(control_pin)` | Exchange the PIN for an `rcToken` and store it |
-| `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=30, wind_mode=1)` | Climate on/off and target temperature |
+| `control_air_conditioner(vehicle_id, enabled, target_temp_c, run_time=15, wind_mode=None)` | Climate on/off and target temperature (`wind_mode=1` restores the APK shape) |
 | `control_condition_inquiry(vehicle_id)` | Ask the car for fresh condition data |
-| `control_doors(vehicle_id, open_value)` | Lock/unlock (PIN-gated) |
-| `control_windows(vehicle_id, open_value, open_type=10)` | Open/close all windows (PIN-gated) |
+| `control_doors(vehicle_id, open_value, pin=None)` | Lock/unlock (PIN-gated, optional per-call PIN) |
+| `control_windows(vehicle_id, open_value, open_type=None)` | Open/close all windows (PIN-gated) |
 | `control_trunk(vehicle_id, open_value)` | Open/close the trunk (PIN-gated) |
 | `control_charge_limit(vehicle_id, percentage)` | Set the maximum charge percentage |
 | `control_charge_schedule(vehicle_id, plan_id, start_time, end_time, enabled, plan_type=1, time_format=1, time_zone="GMT+08:00")` | Update the charging schedule |
@@ -1863,12 +1965,13 @@ Commands and results:
 | `control_departure_plan_delete(vehicle_id, plan_id, serial_type="1", require_rc_token=False)` | Delete a departure plan |
 | `control_departure_plan_validity(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Enable/disable a departure plan |
 | `control_departure_plan_enabled(vehicle_id, plan_id, enabled, serial_type="1", require_rc_token=False)` | Start/stop a departure plan immediately |
-| `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Add a battery heating plan |
-| `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="2", require_rc_token=False)` | Update a battery heating plan |
-| `control_heating_plan_remove(vehicle_id, plan_id, serial_type="2", require_rc_token=False)` | Remove a battery heating plan |
-| `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="2", require_rc_token=False)` | Enable/disable a battery heating plan |
+| `control_heating_plan_add(vehicle_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Add a battery heating plan |
+| `control_heating_plan_update(vehicle_id, plan_id, end_data, plan_type=1, serial_type="5", require_rc_token=False)` | Update a battery heating plan |
+| `control_heating_plan_remove(vehicle_id, plan_id, serial_type="5", require_rc_token=False)` | Remove a battery heating plan |
+| `control_heating_plan_availability(vehicle_id, plan_id, enabled, serial_type="5", require_rc_token=False)` | Enable/disable a battery heating plan |
 | `control_fota_plan(vehicle_id, appointment, timestamp, serial_type="1", require_rc_token=False)` | Schedule an OTA upgrade appointment |
 | `control_result(vehicle_id, command_id)` | Raw status payload of a signed command |
+| `send_raw_command(vehicle_id, control, params=None, *, needs_pin=True, wait=True, timeout=30.0, interval=1.0)` | Diagnostics: send a signed `control/*` command and return a `RawCommandResult` |
 | `control_result_status(vehicle_id, command_id)` | Classified `CommandResult` |
 
 ## Pending verification
@@ -1876,15 +1979,16 @@ Commands and results:
 Without a real Mazda account the following cannot be confirmed and remain *unverified*:
 
 1. Which headers `cma-app-gw` accepts (whether the Changan header set applies as-is);
-   `x-os-version` has no literal in the Mazda DEX and is sent by parity.
+   `x-os-version` has no literal in the Mazda DEX and the APK profile sends it by parity.
 2. The exact `condition/v2` and `function-config` response shapes (block names are assumed to
    match the Changan v1 shape, and only the v2 condition route exists in the Mazda app).
 3. That the CA gateway accepts a Mazda account access token as `X-Tsp-User-Token` /
    `X-VCS-User-Token`, and one complete MQTT snapshot (topics, `secretKey`, parameter names).
-4. The exact email-code login body (`salesCountry` is not a Mazda DEX literal), the
-   password-login body, the `/v2` routes, the logout response and the signed-command bodies.
+4. The exact email-code login body (`salesCountry` is not a Mazda DEX literal) and the logout
+   response; the password body follows the third-party live report but still needs our own capture.
 5. The `departure-plans/plan-list` and `heating-plans/*` request bodies (builders
-   VMP-extracted) and the heating-plan serial type default (`"2"`).
+   VMP-extracted); the heating-plan serial type `5` follows the third-party report for two endpoints
+   and our family-wide parity decision, and still needs our own capture.
 6. The `serial_type` and `require_rc_token` defaults of the optional command families, recorded
    from the app constants and pending full live validation.
 7. That the gateway enforces the PIN-only `rcToken` rule observed on the shared Changan backend
@@ -2052,7 +2156,7 @@ of the shared Changan app code, ported into `mazda/mqtt.py`; the tables in
 | `trunk` | `door.trunk` | `doors.trunk_open` |
 | `hood`, `hoodStatus` | `door.hood` | `doors.hood_open` |
 | `driverDoorLock`, `passengerDoorLock` | `door.driverLock`, `door.passengerLock` | `doors.locked`, `doors.driver_locked`, `doors.passenger_locked` |
-| `diverWindow` (app typo), `passengerWindow`, `leftRearWindow`, `rightRearWindow` | `window.windows[0..3]` | `windows.*_open` |
+| `leftRearWindow`, `rightRearWindow`, `diverWindow` (app typo), `passengerWindow` | `window.windows = [rear_left, rear_right, front_left, front_right]` | `windows.*_open` |
 | `highBeam`, `lowBeam`, `positionLamp`, `frontFoglamp`, `rearFoglamp`, `turnLndicatorLeft` (app typo), `turnLndicatorRight` | `lamp.*` | `lamps.*` |
 | `lfTyrePressure`, `rfTyrePressure`, `lrTyrePressure`, `rrTyrePressure` | `tire.*.pressure` (kPa) | `tires.*.pressure_bar` (kPa / 100) |
 | `leftFrontTireTemperature`, `rightFrontTireTemperature`, `leftRearTireTemperature`, `rightRearTireTemperature` | `tire.*.temperature` | `tires.*.temperature_c` |
@@ -2083,18 +2187,17 @@ Notes:
 
 ## 6. Unknown and absent values
 
-- An absent parameter becomes `None` in the normalized payload; the shared parser then
-  materializes it as the model default. `climate.power_on` and `connected` stay `None` ("not
-  reported") only when their normalized input is absent; the web of booleans defaults to
-  `False` and the numeric fields to `None` or `0`.
+- An absent parameter becomes `None` in the normalized payload; the shared parser keeps absent
+  door, window, lamp, lock, charger and tire-alarm flags as `None` ("not reported"). Numeric
+  fields stay `None` when absent and a reported zero remains an explicit false or zero.
 - `connectStatus` is forced to `1` by the mapping, so every MQTT snapshot reports
   `connected = True`.
 - `chargDeltMins = 8191` means "no remaining-time estimate" and becomes `None`, never a number.
 - This port applies no sleep-sentinel or range rule to the seat levels: the raw heating gear
   (0-6) is halved to the app's 0-3 scale and ventilation is passed through as reported, with
-  absent values becoming `0` after the parse. Out-of-range values are treated literally; whether
-  a sleeping module reports a sentinel on this platform is pending live validation. Callers that
-  keep state should retain the last plausible level when a report degrades.
+  absent or out-of-range values exposed as unknown. Whether a sleeping module reports a sentinel
+  on this platform is pending live validation. Callers that keep state should retain the last
+  plausible level when a report degrades.
 - The exact sleep behaviour of the Mazda modules over MQTT is unverified; the whole path is
   pending live validation.
 
@@ -2171,6 +2274,7 @@ Result of a successful login or refresh.
 | `ca_user_id` | `str?` | `None` | CA user id |
 | `cac_user_id` | `str?` | `None` | CAC user id |
 | `user_id` | `str?` | `None` | Account user id |
+| `email_verify` | `bool` | `False` | True while the gateway requires the new-device email verification code |
 
 ### `UserProfile`
 
@@ -2222,6 +2326,22 @@ listed in [Vehicle capabilities](api.md#8-vehicle-capabilities), and `trim_hint`
 front seat reports ventilation else `pro` (`from_codes` never produces `unknown`). A `…BT` code
 only reports that the car carries the capability, not that the cloud can control it.
 
+### `BatteryPreheatPlan`
+
+The car's own battery preheating plan (`planType` 0), returned by
+`get_battery_preheat_plan`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `plan_id` | `str?` | `None` | Gateway plan id |
+| `plan_type` | `int` | `0` | Plan type; 0 is the battery preheat plan |
+| `end_data` | `str?` | `None` | End time as `YYYYmmddHHMMSS` |
+| `is_valid` | `bool` | `False` | Enabled state reported by the car |
+| `raw` | `dict` | `{}` | Original plan payload |
+
+`BatteryPreheatPlan.from_payload(payload)` parses the raw entry used by the coordinator and the
+switch/time entities.
+
 ## 3. Telemetry
 
 ### `VehicleCondition`
@@ -2240,6 +2360,9 @@ Full telemetry snapshot shared by the REST and MQTT paths.
 | `epb_status` | `int?` | `None` | Raw electronic parking brake status |
 | `power_status` | `int?` | `None` | Raw power status |
 | `vehicle_status` | `int?` | `None` | Raw vehicle status |
+| `vehicle_state_label` | `str?` | `None` | `driving` / `parked` |
+| `power_state_label` | `str?` | `None` | `off` / `accessory` / `on` |
+| `charge_state_label` | `str?` | `None` | `not_charging`, `ac_connected`, `dc_connected`, `ac_charging`, `dc_charging` or `charge_stopped` |
 | `engine_on` | `bool` | `False` | Drivetrain running |
 | `connected` | `bool?` | `None` | Cloud connection; `None` when not reported |
 | `battery` | `BatteryCondition` | empty | Battery and charging |
@@ -2263,16 +2386,17 @@ them (the VIN falls back to the `vin` argument and then to `""`).
 | --- | --- | --- | --- |
 | `soc_percentage` | `int?` (0-100) | `None` | State of charge (%) |
 | `remaining_range_km` | `int?` | `None` | Estimated range (km) |
-| `charging_status` | `str?` | `None` | Raw charging state (`0`-`5`) |
-| `charger_connected` | `bool` | `False` | Charging cable plugged in |
+| `charging_status` | `str?` | `None` | Raw charging state (MQTT `0`-`5`, REST `0/4/6/7`) |
+| `charger_connected` | `bool?` | `None` | Charging cable plugged in; `None` when not reported |
 | `ac_gun_connected` | `bool?` | `None` | AC charging gun connected; `None` when not reported |
-| `dc_gun_connected` | `bool` | `False` | DC charging gun connected |
+| `dc_gun_connected` | `bool?` | `None` | DC charging gun connected; `None` when not reported |
 | `charge_current_a` | `float?` | `None` | Charging current (A) |
 | `ac_charge_current_a` | `float?` | `None` | AC charging current (A) |
 | `dc_charge_current_a` | `float?` | `None` | DC charging current (A) |
 | `remaining_charge_time_min` | `int?` | `None` | Remaining charge time (min); the `8191` sentinel becomes `None` |
 | `charge_limit_percent` | `int?` (0-100) | `None` | Maximum charge percentage |
 | `charge_schedule_enabled` | `bool` | `False` | Charging schedule enabled (`isValid` when present, else both switches `1`) |
+| `charge_schedule_end_switch` | `int?` | `None` | Raw plan `endSwitch`, kept for time edits |
 | `charge_schedule_start` / `charge_schedule_end` | `str?` | `None` | Schedule window |
 | `charge_plan_id` | `str?` | `None` | Raw plan id |
 | `charge_plan_type` | `int?` | `None` | Raw plan type |
@@ -2281,7 +2405,9 @@ them (the VIN falls back to the `vin` argument and then to `""`).
 
 A `0`/`1` charging-gun state means "not connected"; higher values mean connected. MQTT snapshots
 never carry the charge-plan block, so the `charge_plan_*` fields and the schedule times stay
-`None`/unset there.
+`None`/unset there. `charge_state_label` uses the CMA `0`-`5` labels for MQTT and the REST
+reference's `0/4/6/7` labels (`not_charging`/`completed`/`charging`/`paused`) for REST, falling
+back to the CMA labels for the other REST values.
 
 ### `FuelCondition`
 
@@ -2299,15 +2425,15 @@ A BEV reports no fuel block and every field stays `None`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `locked` | `bool` | `True` | Doors locked (driver lock preferred, else passenger, else `True`) |
+| `locked` | `bool?` | `None` | Doors locked (driver lock preferred, else passenger, else unknown) |
 | `driver_locked` / `passenger_locked` | `bool?` | `None` | Individual lock states when reported |
-| `driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` | `bool` | `False` | Open doors |
-| `trunk_open` / `hood_open` | `bool` | `False` | Boot / hood |
+| `driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` | `bool?` | `None` | Open doors; `None` when not reported |
+| `trunk_open` / `hood_open` | `bool?` | `None` | Boot / hood; `None` when not reported |
 
 ### `WindowsCondition`
 
-`front_left_open`, `front_right_open`, `rear_left_open`, `rear_right_open` (all `bool`, default
-`False`).
+`front_left_open`, `front_right_open`, `rear_left_open`, `rear_right_open` (all `bool?`, default
+`None`; `None` means the window state was not reported).
 
 ### `SeatStatus` and `SeatsCondition`
 
@@ -2336,14 +2462,14 @@ does not publish a made-up level. `SeatsCondition` has the four positions `front
 ### `TireStatus` and `TiresCondition`
 
 `TireStatus` holds `pressure_bar` (`float?`, converted from the raw kPa), `temperature_c`
-(`float?`) and `alarm` (`bool`, default `False`; true when the payload's `alarm` is truthy or its
-`status` is present and not `0`). `TiresCondition` has the four positions `front_left`,
-`front_right`, `rear_left`, `rear_right`.
+(`float?`) and `alarm` (`bool?`, default `None`; true when either the payload's `alarm` or its
+`status` is truthy, false when either is explicitly off, unknown when neither is reported).
+`TiresCondition` has the four positions `front_left`, `front_right`, `rear_left`, `rear_right`.
 
 ### `LampsCondition`
 
 `high_beam`, `low_beam`, `position_lamp`, `front_fog`, `rear_fog`, `left_turn`, `right_turn` (all
-`bool`, default `False`).
+`bool?`, default `None`; `None` means the lamp state was not reported).
 
 ## 4. Commands
 
@@ -2363,6 +2489,15 @@ String enum: `pending`, `success`, `already_done`, `failed`.
 `CommandResult.from_payload(payload)` classifies absent `resultCode`/`-100` as `pending`,
 `0`/`1201` as `success`, `1015` as `already_done` and `-1`/`-2`/unknown/non-numeric as `failed`;
 `code` is `None` when `resultCode` is absent or not an integer.
+
+### `RawCommandResult`
+
+Diagnostics result of `send_raw_command`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command_id` | `str` | required | Command id returned by the gateway |
+| `result` | `CommandResult?` | `None` | Polled result; `None` when the caller skips waiting |
 
 ## 5. Module constants
 

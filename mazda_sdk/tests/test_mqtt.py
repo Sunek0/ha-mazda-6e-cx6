@@ -433,7 +433,7 @@ def test_normalize_mqtt_params_maps_telemetry():
     assert condition["door"]["doors"] == [1, 0, 0, 1]
     assert condition["door"]["trunk"] == 0
     assert condition["door"]["driverLock"] == 0
-    assert condition["window"]["windows"] == [1, 0, 0, 0]
+    assert condition["window"]["windows"] == [0, 0, 1, 0]
     assert condition["tire"]["leftFront"]["pressure"] == 240
     assert condition["tire"]["leftFront"]["temperature"] == 31.5
     assert condition["tire"]["rightBack"]["alarm"] == 1
@@ -600,3 +600,13 @@ def test_normalize_mqtt_params_drops_the_sentinel_current():
 
     assert condition["charge"]["dcChargeCurrent"] == 0.0
     assert condition["charge"]["chargeCurrent"] == 0.0
+
+
+def test_charge_gun_flags_accept_normalized_booleans():
+    from mazda.mqtt import charge_gun_flags
+
+    assert charge_gun_flags(5, ac_gun_value=True, dc_gun_value=False) == (
+        True,
+        True,
+        False,
+    )
