@@ -102,3 +102,30 @@ def test_safe_headers_keeps_timestamps():
         "x-tsp-timestamp": "1700000000000",
         "x-vcs-timestamp": "1700000000000",
     }
+
+
+@pytest.mark.parametrize("body", ["invalid gateway body with test_command_id", None])
+async def test_rejected_response_never_echoes_sensitive_data(caplog, body):
+    from mazda import MazdaAPIError
+    from mazda.endpoints import MAZDA_CONTROL_RESULT
+
+    def respond(request):
+        if body:
+            return httpx.Response(503, text=body)
+        return httpx.Response(
+            503, json={"msg": "failed for test_command_id at https://example.com/hidden_path",
+                       "vin": "hidden_vin", "command_id": "test_command_id"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = MazdaClient(httpx_client=http, enable_api_logging=True)
+        client.access_token = "test_access_token"
+        with caplog.at_level(logging.WARNING, logger="mazda_sdk"):
+            with pytest.raises(MazdaAPIError) as caught:
+                await client._request(
+                    MAZDA_CONTROL_RESULT, {"commandId": "test_command_id"}, auth_required=True
+                )
+        combined = f"{caplog.text} {caught.value}"
+        assert "test_command_id" not in combined
+        assert "hidden_vin" not in combined
+        assert "hidden_path" not in combined

@@ -27,6 +27,7 @@ from mazda.exceptions import (
     MazdaError,
     MazdaRateLimitError,
 )
+from mazda.mqtt_live import MazdaLiveReport, MazdaLiveStatus, MazdaLiveTelemetry
 from mazda.models import (
     AuthToken,
     BatteryCondition,
@@ -51,10 +52,13 @@ from mazda.models import (
     WindowsCondition,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "MazdaClient",
+    "MazdaLiveReport",
+    "MazdaLiveStatus",
+    "MazdaLiveTelemetry",
     "MazdaEnvironment",
     "MAZDA_ENVIRONMENTS",
     "DEFAULT_MAZDA_ENVIRONMENT",

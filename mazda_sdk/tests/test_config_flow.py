@@ -504,6 +504,25 @@ async def test_options_flow_round_trip():
 
 
 @pytest.mark.asyncio
+async def test_live_telemetry_option_is_off_by_default_and_europe_only():
+    flow = _options_flow()
+    result = await flow.async_step_init()
+    marker = next(
+        key for key in result["data_schema"].schema if key.schema == "live_telemetry"
+    )
+    assert marker.default() is False
+
+    result = await flow.async_step_init({"live_telemetry": True})
+    assert result["data"]["live_telemetry"] is True
+
+    result = await flow.async_step_init({"live_telemetry": True, "environment": "asia"})
+    assert "live_telemetry" not in result["data"]
+
+    result = await _options_flow({"environment": "asia"}).async_step_init()
+    assert all(key.schema != "live_telemetry" for key in result["data_schema"].schema)
+
+
+@pytest.mark.asyncio
 async def test_options_flow_validates_a_new_pin():
     client = _PinClient()
     flow = _options_flow(client=client)
@@ -985,3 +1004,97 @@ async def test_registry_migration_keeps_the_car_id_for_an_empty_vin():
 
     assert car.identifiers == {(DOMAIN, "car-1")}
     assert entities.updates == [("sensor.soc", "car-1_battery_soc")]
+
+
+@pytest.mark.parametrize(
+    ("entry_data", "unique_id", "login_email", "expected"),
+    [
+        ({"email": "same@example.com", "user_id": "different"}, "same@example.com",
+         "same@example.com", False),
+        ({"email": "same@example.com"}, "same@example.com", "different@example.com", False),
+        ({"email": " SAME@example.com "}, "same@example.com", "same@example.com", True),
+        ({"vehicle_id": "car-1"}, "old-placeholder", "same@example.com", True),
+        ({}, "old-placeholder", "same@example.com", False),
+    ],
+)
+async def test_reauth_verifies_account_before_persisting(entry_data, unique_id, login_email, expected):
+    flow = _patched_flow(source="reauth")
+    entry = SimpleNamespace(entry_id="entry-1", data=entry_data, options={}, unique_id=unique_id)
+    flow.hass.config_entries = SimpleNamespace(async_entries=lambda domain: [entry])
+    flow._get_reauth_entry = lambda: entry
+    flow.async_update_reload_and_abort = lambda *args, **kwargs: kwargs
+    client = _FakeClient()
+    token = AuthToken(access_token="test_access_token", user_id="user-1")
+
+    result = await flow._async_finish_login(
+        client, token, {"email": login_email}, step_id="email_password", errors={}
+    )
+
+    if expected:
+        assert result["reason"] == "reauth_successful"
+        assert result["data_updates"]["user_id"] == "user-1"
+    else:
+        assert result["errors"] == {"base": "wrong_account"}
+    assert client.closed
+
+
+@pytest.mark.parametrize("stage", ["first_refresh", "precondition", "platforms", "cancel"])
+async def test_setup_failure_unwinds_owned_resources(monkeypatch, stage):
+    import custom_components.mazda_6e_cx6 as integration
+
+    from homeassistant.exceptions import ConfigEntryNotReady
+
+    entry = SimpleNamespace(
+        entry_id="test-entry",
+        options={},
+        data={"device_id": "test-device", "public_key": "test-public-key",
+              "private_key": "test-private-key", "vehicle_ids": ["car-1"]},
+        subentries={},
+        async_on_unload=lambda callback: None,
+    )
+    vehicle = Vehicle(car_id="car-1", vin="")
+    failure = (ConfigEntryNotReady("no vehicles") if stage == "first_refresh" else
+               asyncio.CancelledError() if stage == "cancel" else RuntimeError("load failed"))
+    client = SimpleNamespace(close=AsyncMock())
+    coordinator = SimpleNamespace(
+        preconditioners={},
+        vehicles=[vehicle],
+        vehicle_uses_mqtt=lambda car_id: False,
+        async_shutdown=AsyncMock(),
+        async_config_entry_first_refresh=AsyncMock(
+            side_effect=failure if stage == "first_refresh" else None
+        ),
+    )
+    preconditioner = SimpleNamespace(
+        async_load=AsyncMock(side_effect=failure if stage == "precondition" else None),
+        async_unload=AsyncMock(),
+    )
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_forward_entry_setups=AsyncMock(
+                side_effect=failure if stage in ("platforms", "cancel") else None
+            ),
+            async_unload_platforms=AsyncMock(return_value=True),
+        )
+    )
+    monkeypatch.setattr(integration, "_build_client", lambda *args: client)
+    monkeypatch.setattr(integration, "MazdaDataUpdateCoordinator", lambda *args, **kwargs: coordinator)
+    monkeypatch.setattr(
+        integration, "_charging_store",
+        lambda *args: SimpleNamespace(async_load=AsyncMock(return_value={})),
+    )
+    monkeypatch.setattr(integration, "_async_migrate_registry", AsyncMock())
+    monkeypatch.setattr(integration, "Preconditioner", lambda *args: preconditioner)
+
+    with pytest.raises(type(failure)):
+        await integration.async_setup_entry(hass, entry)
+
+    assert not hasattr(entry, "runtime_data")
+    client.close.assert_awaited_once()
+    coordinator.async_shutdown.assert_awaited_once()
+    if stage != "first_refresh":
+        preconditioner.async_unload.assert_awaited_once()
+    if stage in {"platforms", "cancel"}:
+        hass.config_entries.async_unload_platforms.assert_awaited_once()
+    else:
+        hass.config_entries.async_forward_entry_setups.assert_not_awaited()

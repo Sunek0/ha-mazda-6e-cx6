@@ -6,9 +6,11 @@ from datetime import UTC, datetime
 import json
 import logging
 import math
+import re
 import secrets
 import ssl
 import time
+from collections.abc import Callable, Iterable
 from typing import Any, Optional
 
 import httpx
@@ -79,7 +81,7 @@ from .exceptions import (
     MazdaRateLimitError,
     parse_retry_after,
 )
-from .redact import redact_for_log, safe_headers
+from .redact import is_sensitive_key, redact_for_log, redact_text, safe_headers
 from .models import (
     AuthToken,
     BatteryCondition,
@@ -100,7 +102,14 @@ from .models import (
     VehicleCondition,
     WindowsCondition,
 )
+from .mqtt_live import (
+    MazdaLiveReport,
+    MazdaLiveStatus,
+    MazdaLiveTelemetry,
+    live_mqtt_device,
+)
 from .mqtt import (
+    BATTERY_CHARGE_STATUS_LABELS,
     CHARGE_TIME_SENTINEL,
     MQTT_CONNACK_REASONS,
     MQTT_DEFAULT_KEEPALIVE,
@@ -120,6 +129,7 @@ from .mqtt import (
     login_request_payload,
     new_request_id,
     normalize_mqtt_params,
+    observation_millis,
     parse_connack,
     parse_publish,
     parse_suback,
@@ -197,21 +207,34 @@ def _is_auth_failure(code: Any, message: Any = None) -> bool:
     refresh once. A command ``rcToken`` wording is handled by the command flow
     and is never treated as a session failure.
     """
+    lowered = str(message or "").lower()
+    if "rctoken" in lowered:
+        return False
     code_str = str(code)
-    if (
+    return (
         "AUTH" in code_str.upper()
         or code_str.startswith("401")
         or code_str in _AUTH_ERROR_CODES
-    ):
-        return True
-    if message is None:
-        return False
-    lowered = str(message).lower()
-    if "rctoken" in lowered:
-        return False
-    return "token" in lowered and any(
-        marker in lowered for marker in ("invalid", "invalidated", "expired", "caduc")
+        or ("token" in lowered and any(
+            marker in lowered for marker in ("invalid", "expired", "caduc")
+        ))
     )
+
+
+class _RejectedControlToken(MazdaAPIError):
+    """The gateway rejected the control token before forwarding the command."""
+
+
+def _is_control_token_rejection(message: Any) -> bool:
+    if not isinstance(message, str):
+        return False
+    return re.fullmatch(
+        r"(?:rctoken\s+(?:is\s+|has\s+)?(?:invalid|invalidated|expired)"
+        r"|(?:invalid|expired)\s+rctoken)[.!]?",
+        message.strip(),
+        re.IGNORECASE,
+    ) is not None
+
 
 
 def _path_value(data: Any, path: tuple[Any, ...]) -> Any:
@@ -328,31 +351,6 @@ def _charge_plan_enabled(charge_plan: dict[str, Any]) -> bool:
     return charge_plan.get("startSwitch") == 1 and charge_plan.get("endSwitch") == 1
 
 
-def _to_millis(value: Any) -> Optional[int]:
-    """Normalize an ISO-8601 string or epoch seconds/milliseconds to epoch ms."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        parsed = int(value)
-        return parsed if abs(parsed) >= 100_000_000_000 else parsed * 1000
-    if isinstance(value, str) and value:
-        text = value.strip()
-        try:
-            parsed = int(float(text))
-        except ValueError:
-            pass
-        else:
-            return parsed if abs(parsed) >= 100_000_000_000 else parsed * 1000
-        try:
-            parsed_dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if parsed_dt.tzinfo is None:
-            parsed_dt = parsed_dt.replace(tzinfo=UTC)
-        return int(parsed_dt.timestamp() * 1000)
-    return None
-
-
 class MazdaClient:
     """Asynchronous client for the Mazda CMA gateway."""
 
@@ -462,6 +460,7 @@ class MazdaClient:
         self._client: Optional[httpx.AsyncClient] = httpx_client
         self._client_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        self._session_generation = 0
         self._last_refresh_attempt_at: Optional[float] = None
         self._refresh_attempt_sequence = 0
         self._refresh_attempt_error: Optional[BaseException] = None
@@ -586,18 +585,37 @@ class MazdaClient:
         json_data: Optional[dict[str, Any]] = None,
         auth_required: bool = False,
         base_url: Optional[str] = None,
+        header_overrides: Optional[dict[str, str]] = None,
+        *,
+        sensitive_values: tuple[str, ...] = (),
     ) -> Any:
         """Perform an HTTP request against the Mazda gateway."""
         if auth_required and not self.access_token:
             raise MazdaAuthError("Access token is required for this operation.")
 
         url = f"{base_url or self.base_url}{path}" if path.startswith("/") else path
+        operation = path if path.startswith("/") else "absolute URL"
         body = json.dumps(json_data or {}, separators=(",", ":"), ensure_ascii=False)
+        request_session = (self.access_token, self.cac_token)
         headers = self._get_headers()
+        headers.update(header_overrides or {})
+        known_secrets = (
+            *sensitive_values,
+            self.access_token,
+            self.refresh_token,
+            self.cac_token,
+            self.rc_token,
+            self.control_pin,
+            self.user_id,
+            self.device_id,
+            self.ca_user_id,
+            self.cac_user_id,
+            *(value for key, value in (json_data or {}).items() if is_sensitive_key(key)),
+        )
         if self.enable_api_logging:
             logger.warning(
                 "Mazda API request path=%s headers=%s payload=%s",
-                path,
+                operation,
                 safe_headers(headers),
                 redact_for_log(json_data or {}),
             )
@@ -612,91 +630,95 @@ class MazdaClient:
                 timeout=self.timeout,
             )
         except httpx.RequestError as exc:
-            logger.error("Network error requesting %s: %s", url, exc)
-            raise MazdaConnectionError(f"Failed to connect to Mazda API: {exc}") from exc
-
-        if response.status_code == 429:
-            raise MazdaRateLimitError(
-                "Mazda rate limit: HTTP 429.",
-                status_code=429,
-                retry_after=parse_retry_after(response.headers.get("Retry-After")),
-            )
-
-        if response.status_code in (401, 403):
-            raise MazdaAuthError(
-                f"Authentication failed with HTTP {response.status_code}."
-            )
+            logger.error("Network error requesting %s: %s", operation, type(exc).__name__)
+            raise MazdaConnectionError(
+                f"Failed to connect to Mazda API ({type(exc).__name__})."
+            ) from None
 
         try:
             payload = response.json()
-        except ValueError as exc:
-            raise MazdaAPIError(
-                f"Invalid JSON response: {response.text[:200]}",
-                status_code=response.status_code,
-            ) from exc
+        except ValueError:
+            payload = None
 
-        if not isinstance(payload, dict):
-            raise MazdaAPIError(
-                f"Unexpected Mazda response: {type(payload).__name__}",
-                status_code=response.status_code,
-            )
+        status = response.status_code
+        envelope = payload if isinstance(payload, dict) else {}
+        code = envelope.get("code")
+        code = code if isinstance(code, (str, int)) else None
+        if isinstance(code, str):
+            code = redact_text(code, known_secrets)
+        message = envelope.get("msg") or envelope.get("message")
+        message = message if isinstance(message, str) else None
+        safe_message = redact_text(message, known_secrets) if message else f"HTTP {status}"
+        detail = f"{code} {safe_message}" if code is not None else safe_message
 
         if self.enable_api_logging:
             logger.warning(
                 "Mazda API response path=%s status=%s body=%s",
-                path,
-                response.status_code,
-                redact_for_log(payload),
+                operation,
+                status,
+                redact_for_log(envelope, secrets=known_secrets)
+                if isinstance(payload, dict) else "<unusable body>",
             )
 
-        if payload.get("success") is False:
-            code = payload.get("code")
-            msg = payload.get("msg") or payload.get("message") or f"HTTP {response.status_code}"
-            if str(code) == "CAC_1_1_01_033":
-                raise MazdaRateLimitError(
-                    f"Mazda rate limit: {code} {msg}",
-                    status_code=response.status_code,
-                    code=code,
-                )
-            if str(code) == "HW_1_1_01_047":
-                raise MazdaRateLimitError(
+        if status == 429 or code in ("CAC_1_1_01_033", "HW_1_1_01_047"):
+            if code == "HW_1_1_01_047":
+                detail = (
                     f"Too many control-code attempts ({code}); wait for the lockout "
-                    "to expire or reset the PIN in the Mazda app.",
-                    status_code=response.status_code,
-                    code=code,
+                    "to expire or reset the PIN in the Mazda app."
                 )
-            if str(code) in ("HW_1_1_01_073", "HW_1_1_01_074"):
+            raise MazdaRateLimitError(
+                f"Mazda rate limit: {detail}",
+                status_code=status,
+                code=code,
+                retry_after=parse_retry_after(response.headers.get("Retry-After")),
+            )
+
+        # A server error does not prove a mutation was rejected, even if its
+        # body resembles an authentication error from an upstream gateway.
+        if status >= 500:
+            raise MazdaAPIError(f"API Error: {detail}", status_code=status, code=code)
+
+        if envelope.get("success") is not True or not response.is_success:
+            if _is_control_token_rejection(message):
+                raise _RejectedControlToken(
+                    f"Remote control token rejected: {detail}", status_code=status, code=code
+                )
+            if code in ("HW_1_1_01_073", "HW_1_1_01_074"):
                 state = (
                     "the control code expired"
-                    if str(code) == "HW_1_1_01_073"
+                    if code == "HW_1_1_01_073"
                     else "no control code is set"
                 )
                 raise MazdaCommandAuthError(
-                    f"Remote control unavailable: {state}; set or reset the PIN in "
-                    "the Mazda app."
+                    f"Remote control unavailable: {state}. Set or reset the PIN in the Mazda app."
+                    f" Gateway response: {detail}",
+                    status_code=status,
+                    code=code,
                 )
-            if str(code) == "COMMON_1_1_01_001" and path.endswith("/serial-no/get"):
+            if code == "COMMON_1_1_01_001" and path.endswith("/serial-no/get"):
                 raise MazdaCommandAuthError(
                     "Remote command signing was rejected; log in again to register "
-                    "a new command-signing key."
+                    f"a new command-signing key. Gateway response: {detail}",
+                    status_code=status,
+                    code=code,
                 )
-            if _is_auth_failure(code, msg):
-                raise MazdaAuthError(f"Authentication failed: {code} {msg}")
-            detail = f"{code} {msg}" if code is not None else msg
-            raise MazdaAPIError(
-                f"API Error: {detail}",
-                status_code=response.status_code,
-                code=code,
-            )
+            if "rctoken" in (message or "").lower():
+                raise MazdaCommandAuthError(
+                    f"Remote control authorization failed: {detail}", status_code=status, code=code
+                )
+            if status in (401, 403) or _is_auth_failure(code, message):
+                error = MazdaAuthError(
+                    f"Authentication failed: {detail}", status_code=status, code=code
+                )
+                error._request_session = request_session
+                raise error
 
-        if not response.is_success:
-            code = payload.get("code")
-            raise MazdaAPIError(
-                f"API Error: HTTP {response.status_code} ({code})",
-                status_code=response.status_code,
-                code=code,
-            )
-
+        if not isinstance(payload, dict):
+            raise MazdaAPIError(f"Invalid Mazda response (HTTP {status}).", status_code=status)
+        if payload.get("success") is False or not response.is_success:
+            error = MazdaAPIError(f"API Error: {detail}", status_code=status, code=code)
+            error._request_session = request_session
+            raise error
         return payload.get("data")
 
     def _ensure_pub_key(self, pub_key: Optional[str] = None) -> str:
@@ -721,6 +743,7 @@ class MazdaClient:
         if not isinstance(data, dict) or not data.get("token"):
             raise MazdaAuthError("Login response did not contain an access token.")
 
+        self._reset_session_caches()
         self.access_token = str(data["token"])
         self.refresh_token = data.get("refreshToken")
         self.cac_token = data.get("cacToken")
@@ -887,6 +910,7 @@ class MazdaClient:
         """
         if not self.access_token:
             return
+        generation = self._session_generation
         try:
             await self._request(MAZDA_LOGOUT, json_data={}, auth_required=True)
         except MazdaError as exc:
@@ -894,13 +918,31 @@ class MazdaClient:
                 "Mazda logout failed (%s); clearing the local session anyway", exc
             )
         finally:
-            self.access_token = None
-            self.refresh_token = None
-            self.cac_token = None
-            self.rc_token = None
-            self.access_token_expires_at = None
-            self._invalidate_mqtt_token()
-            self._invalidate_mqtt_config()
+            if generation == self._session_generation:
+                self._reset_session_caches()
+                self.access_token = None
+                self.refresh_token = None
+                self.cac_token = None
+                self.access_token_expires_at = None
+                self.user_id = None
+                self.ca_user_id = None
+                self.cac_user_id = None
+                self.email_verify = False
+
+    def _reset_session_caches(self) -> None:
+        """Invalidate credentials and refresh work from a previous login."""
+        self._session_generation += 1
+        self.rc_token = None
+        self._invalidate_mqtt_token()
+        self._invalidate_mqtt_config()
+        self._last_refresh_attempt_at = None
+        self._refresh_attempt_error = None
+
+    def _require_session_generation(
+        self, generation: int, error_type: type[MazdaAuthError] = MazdaAuthError
+    ) -> None:
+        if generation != self._session_generation:
+            raise error_type("The Mazda session changed during the request.")
 
     @staticmethod
     def _jwt_expiry(token: Optional[str]) -> Optional[int]:
@@ -924,20 +966,34 @@ class MazdaClient:
             return False
         return time.time() >= self.access_token_expires_at - margin_seconds
 
-    async def refresh_tokens(self, force: bool = False) -> AuthToken:
+    async def refresh_tokens(
+        self,
+        force: bool = False,
+        *,
+        rejected_token: str | None = None,
+        rejected_session: tuple[str | None, str | None] | None = None,
+    ) -> AuthToken:
         """Refresh the international session tokens.
 
         Periodic attempts are throttled with the app's monotonic 30-minute
         window and serialized with a per-client lock, so concurrent callers
         cause at most one request in flight and share its outcome. A refresh
         justified by the access token JWT ``exp``, or an explicit ``force`` for
-        an authentication rejection, bypasses the throttle.
+        an authentication rejection, bypasses the throttle. Pass the rejected
+        access token or the access/CAC pair to reuse a session already refreshed.
         """
         if not self.refresh_token:
             raise MazdaAuthError("No refresh token is available.")
 
+        generation = self._session_generation
         seen_attempt = self._refresh_attempt_sequence
         async with self._refresh_lock:
+            self._require_session_generation(generation)
+            if rejected_session is not None:
+                if rejected_session != (self.access_token, self.cac_token):
+                    return self._current_auth_token()
+            elif rejected_token is not None and self.access_token != rejected_token:
+                return self._current_auth_token()
             if self._refresh_attempt_sequence != seen_attempt:
                 if self._refresh_attempt_error is not None:
                     raise self._refresh_attempt_error
@@ -960,6 +1016,7 @@ class MazdaClient:
 
         # The attempt is recorded before the request, so failures occupy the
         # window for reactive attempts too, like the app interceptor does.
+        generation = self._session_generation
         self._last_refresh_attempt_at = time.monotonic()
         self._refresh_attempt_error = None
         try:
@@ -967,6 +1024,7 @@ class MazdaClient:
                 MAZDA_REFRESH_TOKEN,
                 json_data={"refreshToken": self.refresh_token},
             )
+            self._require_session_generation(generation)
 
             if not isinstance(data, dict) or not data.get("token"):
                 raise MazdaAuthError(
@@ -990,7 +1048,7 @@ class MazdaClient:
                     "Mazda token refresh returned the same access token; keeping "
                     "the refresh window"
                 )
-            elif data.get("cacToken"):
+            if data.get("cacToken"):
                 logger.info("Mazda token refresh returned a new CAC token")
             else:
                 logger.warning(
@@ -1000,8 +1058,9 @@ class MazdaClient:
 
             token = self._current_auth_token()
         except Exception as exc:
-            self._refresh_attempt_sequence += 1
-            self._refresh_attempt_error = exc
+            if generation == self._session_generation:
+                self._refresh_attempt_sequence += 1
+                self._refresh_attempt_error = exc
             raise
         else:
             self._refresh_attempt_sequence += 1
@@ -1242,7 +1301,19 @@ class MazdaClient:
 
         charge_status = charge.get("chargeStatus")
         parsed_status = _as_int(charge_status)
-        if source == "rest":
+        alternate_status = (
+            _as_int(charge.get("batteryChargeStatus"))
+            if source == "mqtt" and parsed_status is None
+            else None
+        )
+        alternate_label = BATTERY_CHARGE_STATUS_LABELS.get(alternate_status)
+        if alternate_label is not None or (
+            source == "mqtt" and parsed_status is None and "batteryChargeStatus" in charge
+        ):
+            charger_connected = _flag(charge.get("chargeConStatus"))
+            ac_gun_connected = _flag(charge.get("acChargeGunConnectStatus"))
+            dc_gun_connected = _flag(charge.get("dcChargeGunConnectStatus"))
+        elif source == "rest":
             if parsed_status == 0:
                 charger_connected = False
                 ac_gun_connected = False
@@ -1311,7 +1382,11 @@ class MazdaClient:
         battery = BatteryCondition(
             soc_percentage=_as_int(status.get("soc")),
             remaining_range_km=_as_int(status.get("drvMileage")),
-            charging_status=str(charge_status) if charge_status is not None else None,
+            charging_status=(
+                str(alternate_status)
+                if alternate_label is not None
+                else str(charge_status) if charge_status is not None else None
+            ),
             charger_connected=charger_connected,
             dc_gun_connected=dc_gun_connected,
             ac_gun_connected=ac_gun_connected,
@@ -1461,7 +1536,7 @@ class MazdaClient:
             right_turn=_flag(lamp.get("rightTurn")),
         )
 
-        last_updated = _to_millis(
+        last_updated = observation_millis(
             raw.get("lastUpdatedAt")
             if raw.get("lastUpdatedAt") is not None
             else status.get("lastUpdatedAt")
@@ -1496,7 +1571,7 @@ class MazdaClient:
                 or CHARGE_STATE_LABELS.get(parsed_status)
             )
             if source == "rest"
-            else CHARGE_STATE_LABELS.get(parsed_status),
+            else alternate_label or CHARGE_STATE_LABELS.get(parsed_status),
             engine_on=engine_on,
             connected=(
                 status.get("connectStatus") == 1
@@ -1520,6 +1595,62 @@ class MazdaClient:
         """Return whether the vehicle reports telemetry over MQTT."""
         return (vehicle.protocol_type or "").upper() == "MQTT"
 
+    def live_telemetry(
+        self,
+        vehicles: Iterable[Vehicle],
+        on_report: Callable[[str, MazdaLiveReport], None],
+        on_status: Callable[[str, MazdaLiveStatus], None],
+    ) -> MazdaLiveTelemetry:
+        """Create a supervised European MQTT listener for these vehicles."""
+        return MazdaLiveTelemetry(self, vehicles, on_report, on_status)
+
+    async def _live_mqtt_request(
+        self, path: str, payload: dict[str, Any]
+    ) -> Any:
+        if self.environment != "prod_eu":
+            raise MazdaAPIError(
+                "Live MQTT requires European production.", code="MQTT_UNSUPPORTED"
+            )
+        if not self.access_token:
+            raise MazdaAuthError("Access token is required for MQTT telemetry.")
+        return await self._request(
+            path,
+            payload,
+            auth_required=True,
+            base_url=self.ca_base_url,
+            header_overrides={
+                "X-Tsp-User-Token": self._authorization_value().rsplit("|", 1)[-1],
+            },
+        )
+
+    async def _get_live_mqtt_config(self, vehicle_id: str) -> dict[str, Any]:
+        """Discover the car's THU and its European MQTT subscription configuration."""
+        functions = await self._live_mqtt_request(
+            MAZDA_CA_GET_CAR_CONF_FUNC, {"carId": str(vehicle_id)}
+        )
+        telematics_unit = live_mqtt_device(functions)
+        if telematics_unit is None:
+            raise MazdaAPIError(
+                "European MQTT cloud device is missing.", code="MQTT_UNSUPPORTED"
+            )
+        config = await self._live_mqtt_request(
+            MAZDA_CA_GET_CONN_CONF, {"deviceType": "1", "deviceId": telematics_unit}
+        )
+        if not isinstance(config, dict):
+            raise MazdaAPIError(
+                "European MQTT connection configuration is unusable.",
+                code="MQTT_UNSUPPORTED",
+            )
+        return config
+
+    async def _get_live_mqtt_token(self) -> str:
+        """Ask the European CA gateway for a fresh live broker credential."""
+        data = await self._live_mqtt_request(MAZDA_CA_GET_AUTH_TOKEN, {})
+        token = data.get("authToken") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token:
+            raise MazdaAPIError("European MQTT auth response did not include authToken.")
+        return token
+
     async def get_mqtt_config(self, vehicle_id: str) -> dict[str, Any]:
         """Fetch the CA gateway MQTT connection configuration for a vehicle.
 
@@ -1527,6 +1658,7 @@ class MazdaClient:
         ``mqtt_config_ttl`` (660 s by default) to avoid one CA request per poll.
         A failed fetch, logout or rejected CONNACK clears the cached value.
         """
+        generation = self._session_generation
         cached = self._mqtt_config_cache.get(vehicle_id)
         if cached is not None:
             expires_at, value = cached
@@ -1564,6 +1696,7 @@ class MazdaClient:
         if not isinstance(data, dict):
             self._mqtt_config_cache.pop(vehicle_id, None)
             raise MazdaAPIError("Unexpected MQTT configuration response.")
+        self._require_session_generation(generation)
         self._mqtt_config_cache[vehicle_id] = (
             time.monotonic() + self.mqtt_config_ttl,
             data,
@@ -1598,6 +1731,7 @@ class MazdaClient:
             and time.monotonic() < self._mqtt_token_expires_at
         ):
             return self._mqtt_token
+        generation = self._session_generation
         self._invalidate_mqtt_token()
         data = await self._request(
             MAZDA_CA_GET_AUTH_TOKEN,
@@ -1607,6 +1741,7 @@ class MazdaClient:
         )
         if not isinstance(data, dict) or not data.get("authToken"):
             raise MazdaAPIError("MQTT auth response did not include authToken.")
+        self._require_session_generation(generation)
         self._mqtt_token = str(data["authToken"])
         self._mqtt_token_expires_at = time.monotonic() + self.mqtt_token_ttl
         return self._mqtt_token
@@ -1619,8 +1754,8 @@ class MazdaClient:
         token = await self.get_mqtt_token()
         try:
             params = await self._read_mqtt_params(config, token)
-        except (asyncio.TimeoutError, EOFError, OSError, ssl.SSLError) as exc:
-            raise MazdaAPIError(f"MQTT telemetry failed: {exc}") from exc
+        except (TimeoutError, EOFError, OSError) as exc:
+            raise MazdaAPIError(f"MQTT telemetry failed ({type(exc).__name__}).") from None
         if not params:
             raise MazdaAPIError("MQTT telemetry did not return vehicle condition.")
         condition = self.parse_condition(
@@ -1644,7 +1779,7 @@ class MazdaClient:
         logger.debug(
             "MQTT unmapped parameters: %s",
             json.dumps(
-                {key: redact_for_log(params[key]) for key in sorted(unmapped)},
+                redact_for_log({key: params[key] for key in sorted(unmapped)}),
                 ensure_ascii=False,
                 sort_keys=True,
                 default=str,
@@ -1878,10 +2013,10 @@ class MazdaClient:
                 elif logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "MQTT unmapped service_code=%s keys=%s",
-                        service_code,
-                        sorted(item_params)
+                        redact_for_log(service_code) if isinstance(service_code, str) else None,
+                        sorted(redact_for_log(key) for key in item_params if isinstance(key, str))
                         if isinstance(item_params, dict)
-                        else repr(item_params),
+                        else type(item_params).__name__,
                     )
         return params
 
@@ -1962,7 +2097,16 @@ class MazdaClient:
 
     async def check_control_code(self, control_pin: str) -> str:
         """Exchange the remote-control PIN for an rcToken."""
+        generation = self._session_generation
+        token = await self._exchange_control_code(control_pin)
+        self._require_session_generation(generation, MazdaCommandAuthError)
+        self.rc_token = token
+        return token
+
+    async def _exchange_control_code(self, control_pin: str) -> str:
+        generation = self._session_generation
         status = await self.get_security_code_status()
+        self._require_session_generation(generation, MazdaCommandAuthError)
         retry_quantity = status.get("retryQuantity")
         try:
             remaining = int(retry_quantity) if retry_quantity is not None else None
@@ -1978,6 +2122,7 @@ class MazdaClient:
                 MAZDA_CHECK_CONTROL_CODE,
                 json_data={"safeCode": self.encrypt_request_value(control_pin)},
                 auth_required=True,
+                sensitive_values=(control_pin,),
             )
         except MazdaRateLimitError:
             raise
@@ -1990,10 +2135,10 @@ class MazdaClient:
                 f"Control PIN rejected ({err.code})",
                 attempts_left=attempts_left,
             ) from err
+        self._require_session_generation(generation, MazdaCommandAuthError)
         if not isinstance(data, dict) or not data.get("rcToken"):
             raise MazdaCommandAuthError("Control-code check did not return an rcToken.")
-        self.rc_token = str(data["rcToken"])
-        return self.rc_token
+        return str(data["rcToken"])
 
     async def _signed_command(
         self,
@@ -2009,47 +2154,46 @@ class MazdaClient:
             raise MazdaCommandNotReady(
                 "Login private key is required to sign commands."
             )
-        reused_rc_token = False
-        if require_rc_token:
+        generation = self._session_generation
+        cached_token = self.rc_token if require_rc_token and not pin else None
+        rc_token = cached_token
+        if require_rc_token and rc_token is None:
             if pin:
-                # A per-call PIN must not reuse a token obtained with another
-                # PIN or from the stored PIN.
-                self.rc_token = None
-                await self.check_control_code(pin)
-            elif self.rc_token:
-                reused_rc_token = True
+                rc_token = await self._exchange_control_code(pin)
             elif self.control_pin:
-                await self.check_control_code(self.control_pin)
+                rc_token = await self.check_control_code(self.control_pin)
             else:
                 raise MazdaCommandNotReady("Control PIN is required for this command.")
-
+        self._require_session_generation(generation, MazdaCommandAuthError)
         serial_data = await self.get_serial_data(serial_type)
+        self._require_session_generation(generation, MazdaCommandAuthError)
         serial_no = self.decrypt_serial_no(serial_data)
         signed_payload = {
             **payload,
             "seriralNo": serial_no,
             "vehicleId": vehicle_id,
         }
-        if require_rc_token and self.rc_token:
-            signed_payload["rcToken"] = self.rc_token
+        if rc_token is not None:
+            signed_payload["rcToken"] = rc_token
         signed_payload["sign"] = self.sign_payload(
             signed_payload, omit_keys=sign_omit_keys
         )
 
         try:
             data = await self._request(
-                path, json_data=signed_payload, auth_required=True
+                path, json_data=signed_payload, auth_required=True,
+                **({"sensitive_values": (pin,)} if pin else {}),
             )
-        except (MazdaAPIError, MazdaAuthError):
-            # A cached rcToken is a session that expires (the official app asks
-            # for the control PIN again roughly weekly); the server only reveals
-            # it is stale when it rejects a command that reused it. Exchange a
-            # fresh token with the stored PIN and retry once.
-            if not (require_rc_token and reused_rc_token and self.control_pin):
+        except _RejectedControlToken:
+            self._require_session_generation(generation, MazdaCommandAuthError)
+            if cached_token is None:
                 raise
-            self.rc_token = None
-            await self.check_control_code(self.control_pin)
-            signed_payload["rcToken"] = self.rc_token or ""
+            if self.rc_token == cached_token:
+                self.rc_token = None
+            if not self.control_pin:
+                raise
+            rc_token = self.rc_token or await self.check_control_code(self.control_pin)
+            signed_payload["rcToken"] = rc_token
             signed_payload["sign"] = self.sign_payload(
                 signed_payload, omit_keys=sign_omit_keys
             )
@@ -2672,7 +2816,7 @@ class MazdaClient:
             if result.status != CommandResultStatus.PENDING:
                 return RawCommandResult(command_id=command_id, result=result)
             if time.monotonic() >= deadline:
-                raise MazdaAPIError(f"Command {command_id} did not confirm in time")
+                raise MazdaAPIError("The command did not confirm in time")
             await asyncio.sleep(interval)
 
     async def control_result(self, vehicle_id: str, command_id: str) -> dict[str, Any]:
@@ -2689,4 +2833,9 @@ class MazdaClient:
     ) -> CommandResult:
         """Fetch and classify the status of a signed command."""
         raw = await self.control_result(vehicle_id, command_id)
-        return CommandResult.from_payload(raw)
+        result = CommandResult.from_payload(raw)
+        if result.error_message:
+            result.error_message = redact_text(
+                result.error_message, (vehicle_id, command_id, self.device_id, self.access_token)
+            )
+        return result

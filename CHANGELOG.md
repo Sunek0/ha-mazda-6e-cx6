@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 - 2026-12-17
+
+### Added
+
+- Add opt-in live MQTT telemetry for eligible European production vehicles. REST continues
+  polling on the configured schedule and supplies telemetry during MQTT outages.
+- Distinguish charging, completed, paused and waiting in live charging reports.
+
+### Fixed
+
+- Retry temporary Mazda session failures and respect gateway rate limits. Reauthentication verifies
+  account identity, and startup retries when the gateway temporarily lists no vehicles.
+- Avoid repeating PIN-protected commands after ambiguous errors. A temporary confirmation failure
+  leaves the result inconclusive, and rejection restores only the fields changed by that command.
+- Restore the selected cabin temperature after restart and send temperature-only updates only
+  while the climate is confirmed on.
+- Preserve structured SDK error codes and sanitize error details and diagnostic logs.
+
 ## 0.3.0 - 2026-11-04
 
 ### Added

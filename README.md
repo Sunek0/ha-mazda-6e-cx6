@@ -109,6 +109,12 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 - Charging sessions: the charging sensor exposes the current and last session (start/end time,
   battery level and range) and the integration reads only charging vehicles every ten minutes.
 - MQTT telemetry for MQTT-backed vehicles through the CA gateway, including the mileage fields.
+  For European production accounts, enable **Live vehicle telemetry** in the integration options
+  to receive incremental updates from eligible vehicles. The connection is read-only and requires
+  no local MQTT broker. The integration keeps polling REST at your selected interval to reconcile
+  readings and continues doing so if a vehicle has no live connection.
+- Live charging reports can distinguish charging, completed, paused and waiting when the vehicle
+  supplies those states. The AC/DC type is shown when a connector reading identifies it.
 - Fuel telemetry on PHEV/range-extender vehicles (fuel level, fuel range and tank capacity); the
   entities are only created when the vehicle reports the fuel capability and its model is not a
   BEV, so electric vehicles keep their entity set minimal.
@@ -119,8 +125,9 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 - Signed REST commands: climate, door lock, windows, trunk, charge limit, charge schedule, departure
   plans, lights and horn.
 - Comfort commands: seat heating and ventilation levels, steering-wheel heating and front defrost.
-- Climate shows the interior temperature and supports on/off; changing the temperature while the
-  climate is off only stores it, so turning it on uses that value without starting it by surprise.
+- Climate shows the interior temperature and supports on/off. A temperature-only change while the
+  climate is off or its state is unknown stores the target across restarts. The next explicit
+  turn-on uses the saved target.
   Remote climate runs for 15 minutes, matching the live-tested profile.
 - The door lock is created with the login keypair and asks for the six-digit control PIN when none
   is stored; stored-PIN entries lock without a prompt. Windows and the trunk stay visible without a
@@ -219,6 +226,31 @@ Open **Settings > Devices & services > Mazda 6e & CX-6e > Configure** to change 
 - **Login, telemetry or commands fail with gateway errors**: the Mazda gateway behaviour is still
   pending live verification. Enable **Log redacted API traffic**, reproduce the failure and report
   it with the redacted log.
+
+## Repository layout and development
+
+This GitHub repository is the distribution mirror HACS reads. Development happens in the
+canonical GitLab repository (`https://scm.suneko.es/DreamApps/ha-mazda`); do not open pull
+requests here.
+
+| Path | Contents |
+| --- | --- |
+| `custom_components/mazda_6e_cx6/` | Home Assistant integration |
+| `mazda_sdk/` | Async Python SDK, its tests, examples and guides |
+| `docs/` | Private reverse-engineering evidence and the release process (not published to the mirror) |
+| `openspec/` | Change proposals and capability specs (not published to the mirror) |
+| `scripts/` | LLM documentation generator and GitHub mirror sync |
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e "mazda_sdk[dev,ha]"
+.venv/bin/python -m pytest mazda_sdk/tests -q
+.venv/bin/python mazda_sdk/examples/basic_status.py
+```
+
+The SDK documentation lives in `mazda_sdk/docs/` and is also published as `mazda_sdk/llms.txt` and
+`mazda_sdk/llms-full.txt`. Releases are tagged `vX.Y.Z` from the `main` branch and published with
+`scripts/sync-github.sh`; see `docs/releasing.md` for the full checklist.
 
 ## Disclaimer
 

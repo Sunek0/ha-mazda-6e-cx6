@@ -114,10 +114,9 @@ except MazdaAPIError:
     condition = await client.get_vehicle_condition(vehicle.car_id, vin=vehicle.vin)
 ```
 
-## 7. Limitations
+## 7. One-shot limitations
 
-- One connection/read/close cycle per call: there is no background session or automatic reconnect.
-  Poll at your own cadence.
+- Each one-shot call performs one connection/read/close cycle. Poll at your own cadence.
 - The path is read-only: remote commands are always REST calls signed with the login keypair (see
   the [remote commands guide](remote-commands.md)); there is no MQTT command channel in the SDK.
 - The broker identity and topics come from the server configuration; the app templates are only a
@@ -128,6 +127,49 @@ except MazdaAPIError:
 - The CA gateway can reject the account; the call fails and the REST condition remains available.
 - Everything on this path is pending live validation with a real Mazda account (see the warning at
   the top).
+
+## 8. Subscribe to European live reports
+
+Use the persistent listener with the `prod_eu` environment after an initial REST read. It
+discovers eligibility from the vehicle's advertised cloud configuration, including vehicles that
+do not have the one-shot MQTT protocol label. For the duration of a listener, use
+`get_vehicle_condition()` for full reads to avoid competing broker sessions.
+
+```python
+import asyncio
+
+from mazda import MazdaLiveReport, MazdaLiveStatus
+
+
+def on_report(car_id: str, report: MazdaLiveReport) -> None:
+    apply_fields(car_id, report.fields, report.observed_at)
+
+
+def on_status(car_id: str, status: MazdaLiveStatus) -> None:
+    update_connection_health(car_id, status.state, status.failure)
+
+
+listener = client.live_telemetry(vehicles, on_report, on_status)
+task = asyncio.create_task(listener.run())
+try:
+    await run_periodic_rest_reconciliation()
+finally:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+```
+
+Cancel the task you created so shutdown also works before the listener starts. The example callbacks represent application logic. The SDK calls them on the listener's event loop
+and expects them to return promptly. A report contains only observed fields in `fields`, keyed by
+tuples such as `("battery", "soc_percentage")`. Use `observed_at` to compare observations in Unix
+seconds, with fractional seconds when available. `None` means the report had no usable timestamp.
+An online-only report may have an observation time while its vehicle condition's telemetry timestamp
+is empty. Reconcile this field independently.
+
+The SDK uses the advertised European telematics unit to bootstrap, shares compatible connections,
+validates TLS, and reconnects with fresh broker credentials. The connection status reports whether a
+vehicle is connecting, connected, reconnecting, unsupported or stopped, with sanitized failure
+categories and received report counters. This subscription implementation uses the community
+European MQTT reference and is covered by simulated connection tests.
 
 ## Next steps
 

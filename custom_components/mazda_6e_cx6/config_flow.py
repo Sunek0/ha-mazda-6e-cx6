@@ -43,9 +43,12 @@ from .const import (
     CONF_OS_VERSION,
     CONF_ENVIRONMENT,
     CONF_USER_ID,
+    CONF_VEHICLE_ID,
+    CONF_VEHICLE_IDS,
     CONF_SCAN_INTERVAL,
     CONF_ENABLE_API_LOGGING,
     CONF_ENABLE_MQTT_CONTROLS,
+    CONF_LIVE_TELEMETRY,
     CONF_CLIENT_PROFILE,
     CLIENT_PROFILE_REFERENCE,
     CLIENT_PROFILES,
@@ -113,6 +116,38 @@ def _login_error(err: MazdaError) -> str:
     if isinstance(err, MazdaAuthError):
         return "invalid_auth"
     return "cannot_connect"
+
+
+def _account_email(entry: config_entries.ConfigEntry) -> str:
+    """Get the verified identity used by both current and migrated entries."""
+    email = str(entry.data.get(CONF_EMAIL) or "").strip().lower()
+    if email:
+        return email
+    unique_id = entry.unique_id or ""
+    return unique_id.strip().lower() if "@" in unique_id else ""
+
+
+def _matches_account(
+    entry: config_entries.ConfigEntry, user_id: str, email: str, vehicles: list[Vehicle]
+) -> bool:
+    previous_user_id = entry.data.get(CONF_USER_ID)
+    if previous_user_id and user_id:
+        return str(previous_user_id) == str(user_id)
+    if previous_email := _account_email(entry):
+        return email.strip().lower() == previous_email
+    if previous_user_id:
+        return False
+
+    vehicle_ids = {
+        str(identifier)
+        for identifier in (
+            *(entry.data.get(CONF_VEHICLE_IDS) or []),
+            entry.data.get(CONF_VEHICLE_ID),
+            entry.unique_id,
+        )
+        if identifier
+    }
+    return any(vehicle_ids.intersection((vehicle.car_id, vehicle.vin)) for vehicle in vehicles)
 
 
 def _vehicle_device_entry(
@@ -555,13 +590,15 @@ class MazdaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 and other.unique_id == unique_id
                 for other in self.hass.config_entries.async_entries(DOMAIN)
             )
-            if taken:
+            if taken or not _matches_account(entry, data_updates[CONF_USER_ID], email, vehicles):
                 errors["base"] = "wrong_account"
                 return self.async_show_form(
                     step_id=step_id,
                     data_schema=data_schema or AUTH_CODE_SCHEMA,
                     errors=errors,
                 )
+            if not data_updates[CONF_USER_ID]:
+                data_updates[CONF_USER_ID] = entry.data.get(CONF_USER_ID, "")
             return self.async_update_reload_and_abort(
                 entry,
                 unique_id=unique_id,
@@ -602,7 +639,7 @@ class MazdaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_DEVICE_ID: entry.data.get(CONF_DEVICE_ID),
             CONF_PRIVATE_KEY: entry.data.get(CONF_PRIVATE_KEY),
             CONF_PUBLIC_KEY: entry.data.get(CONF_PUBLIC_KEY),
-            CONF_EMAIL: entry.data.get(CONF_EMAIL, ""),
+            CONF_EMAIL: _account_email(entry),
             CONF_COUNTRY: entry.data.get(CONF_COUNTRY, DEFAULT_COUNTRY),
             CONF_ENVIRONMENT: entry.options.get(
                 CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT
@@ -644,6 +681,7 @@ class MazdaOptionsFlow(OptionsFlowWithReload):
         options = self.config_entry.options
         errors: dict[str, str] = {}
         placeholders = {"attempts": "?"}
+        current_environment = options.get(CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT)
 
         if user_input is not None:
             new_options = {
@@ -662,6 +700,8 @@ class MazdaOptionsFlow(OptionsFlowWithReload):
                 else:
                     errors[CONF_CONTROL_PIN] = "pin_required"
             if not errors:
+                if new_options.get(CONF_ENVIRONMENT, current_environment) != DEFAULT_ENVIRONMENT:
+                    new_options.pop(CONF_LIVE_TELEMETRY, None)
                 return self.async_create_entry(title="", data=new_options)
 
         defaults = user_input or {}
@@ -712,6 +752,18 @@ class MazdaOptionsFlow(OptionsFlowWithReload):
                         options.get(CONF_ENABLE_MQTT_CONTROLS, False),
                     ),
                 ): bool,
+                **(
+                    {
+                        vol.Optional(
+                            CONF_LIVE_TELEMETRY,
+                            default=defaults.get(
+                                CONF_LIVE_TELEMETRY, options.get(CONF_LIVE_TELEMETRY, False)
+                            ),
+                        ): bool,
+                    }
+                    if current_environment == DEFAULT_ENVIRONMENT
+                    else {}
+                ),
                 vol.Optional(
                     CONF_OS_VERSION,
                     default=defaults.get(

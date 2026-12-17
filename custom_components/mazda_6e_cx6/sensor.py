@@ -406,6 +406,7 @@ SENSORS: tuple[MazdaSensorDescription, ...] = (
             "completed",
             "charging",
             "paused",
+            "waiting",
         ),
     ),
     MazdaSensorDescription(

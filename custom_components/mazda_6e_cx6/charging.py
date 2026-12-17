@@ -37,12 +37,16 @@ _END_FIELDS = ("end", "end_level", "end_range")
 
 
 def charging_flag(condition: Any) -> Optional[bool]:
-    """Return whether a condition reports the car charging (``None`` = unknown).
+    """Return whether a condition reports the car charging (None is unknown)."""
+    label = getattr(condition, "charge_state_label", None)
+    if label in ("charging", "ac_charging", "dc_charging"):
+        return True
+    if label in (
+        "not_charging", "ac_connected", "dc_connected", "charge_stopped",
+        "completed", "paused", "waiting",
+    ):
+        return False
 
-    MQTT ``ChrgSts`` uses the CMA ``0``-``5`` enum (only 3/4 charge); the
-    REST app observed live uses ``6`` for charging and ``4``/``7`` for
-    completed/paused. Other values are not treated as charging.
-    """
     status = condition.battery.charging_status
     if status is None:
         return None

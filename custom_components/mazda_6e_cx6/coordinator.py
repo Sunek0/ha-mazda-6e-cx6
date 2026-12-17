@@ -6,14 +6,16 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .charging import ChargingSessionManager, charging_flag
+from .live_conditions import LiveConditions, keep_previous_odometer
 from .mazda import (
     BatteryPreheatPlan,
     CommandResult,
@@ -23,12 +25,15 @@ from .mazda import (
     MazdaClient,
     MazdaCommandAuthError,
     MazdaCommandNotReady,
+    MazdaConnectionError,
     MazdaError,
     MazdaRateLimitError,
     Vehicle,
     VehicleCapabilities,
     VehicleCondition,
 )
+from .mazda.mqtt import observation_millis as _to_millis
+from .mazda.redact import redact_text
 from .const import (
     DOMAIN,
     DEFAULT_SCAN_INTERVAL,
@@ -36,7 +41,13 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_REFRESH_TOKEN,
     CONF_CAC_TOKEN,
+    CONF_ENVIRONMENT,
+    CONF_LIVE_TELEMETRY,
+    DEFAULT_ENVIRONMENT,
 )
+
+if TYPE_CHECKING:
+    from .mazda import MazdaLiveReport, MazdaLiveStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +58,12 @@ class _OptimisticFieldHold:
 
     expires: float
     value: Any
+    owner: str | None
+    started: float
+    observed: Any
+    observed_at: int | None
+    previous_hold: "_OptimisticFieldHold | None"
+    received_observation: bool = False
 
 _COMMAND_RESULT_INTERVAL = 1.0
 _COMMAND_TIMEOUT = 60.0
@@ -60,19 +77,33 @@ _CHARGING_READ_INTERVAL = 600.0
 _CA_TOKEN_ERROR_CODES = {"APIGW_-1_7_01_004", "APIGW_1_7_02_001"}
 
 
+class _CommandRejected(HomeAssistantError):
+    """The vehicle explicitly rejected a submitted command."""
+
+
+def _is_temporary_error(error: MazdaError) -> bool:
+    return (
+        isinstance(error, (MazdaConnectionError, MazdaRateLimitError))
+        or isinstance(error, MazdaAPIError)
+        and error.status_code is not None
+        and error.status_code >= 500
+    )
+
+
 def _raise_command_failure(result: CommandResult) -> NoReturn:
     """Raise the translated error for a failed command result."""
-    unreachable = "TBOX_" in (result.error_message or "")
+    error_message = redact_text(result.error_message or "")
+    unreachable = "TBOX_" in error_message
     message = (
         f"Mazda command failed with result code {result.code}: "
-        f"{result.error_message}"
+        f"{error_message}"
     )
     if unreachable:
         message += (
             " (the vehicle did not accept the command; it may be "
             "offline or busy, try again when it is awake)"
         )
-    raise HomeAssistantError(
+    raise _CommandRejected(
         message,
         translation_domain=DOMAIN,
         translation_key=(
@@ -82,7 +113,7 @@ def _raise_command_failure(result: CommandResult) -> NoReturn:
         ),
         translation_placeholders={
             "code": str(result.code),
-            "message": str(result.error_message),
+            "message": error_message,
         },
     )
 
@@ -100,6 +131,25 @@ def _diff_paths(before: Any, after: Any, prefix: str = "") -> dict[str, Any]:
     return changes
 
 
+def _observation_millis(condition: VehicleCondition) -> int | None:
+    """Prefer the original report time to the public whole-second timestamp."""
+    mqtt = condition.mqtt_raw_data
+    if mqtt is not None:
+        for key in ("lastUpdatedTime", "lastUpdatedAt", "latestDate"):
+            if (stamp := _to_millis(mqtt.get(key))) is not None:
+                return stamp
+        return None
+
+    raw = condition.raw_data or {}
+    status = raw.get("vehicleStatus")
+    for value in (raw.get("lastUpdatedAt"), status.get("lastUpdatedAt") if isinstance(status, dict) else None):
+        if (stamp := _to_millis(value)) is not None:
+            return stamp
+    if condition.last_updated_timestamp is not None:
+        return condition.last_updated_timestamp * 1000
+    return None
+
+
 def _path_get(obj: Any, path: str) -> Any:
     for part in path.split("."):
         obj = getattr(obj, part)
@@ -112,8 +162,6 @@ def _path_set(obj: Any, path: str, value: Any) -> None:
         obj = getattr(obj, part)
     setattr(obj, parts[-1], value)
 
-
-_ODOMETER_RESET_RATIO = 0.9
 
 _GROUP_KEYS: dict[str, frozenset[str]] = {
     "doors": frozenset(
@@ -185,26 +233,13 @@ _REST_GROUP_KEYS = {
 
 def _retain_odometer(previous: Any, condition: Any) -> None:
     """Keep the last odometer when a report would move it backwards."""
-    previous_value = previous.total_odometer_km
-    value = condition.total_odometer_km
-    if previous_value is None:
-        return
-    if value is None:
-        condition.total_odometer_km = previous_value
-        return
-    if value >= previous_value:
-        return
-    previous_timestamp = previous.last_updated_timestamp
-    current_timestamp = condition.last_updated_timestamp
-    if (
-        previous_timestamp is not None
-        and current_timestamp is not None
-        and current_timestamp < previous_timestamp
+    if keep_previous_odometer(
+        previous.total_odometer_km,
+        condition.total_odometer_km,
+        previous.last_updated_timestamp,
+        condition.last_updated_timestamp,
     ):
-        condition.total_odometer_km = previous_value
-        return
-    if value >= _ODOMETER_RESET_RATIO * previous_value:
-        condition.total_odometer_km = previous_value
+        condition.total_odometer_km = previous.total_odometer_km
 
 
 def _group_was_reported(condition: VehicleCondition, group: str) -> bool:
@@ -297,6 +332,7 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
             hass,
             _LOGGER,
             name=DOMAIN,
+            config_entry=entry,
             update_interval=update_interval,
         )
         self.entry = entry
@@ -314,6 +350,145 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         self.charging: ChargingSessionManager | None = None
         self._charging_read_task: asyncio.Task | None = None
         self._charging_read_stop: asyncio.Event | None = None
+        self._live_opt_in = bool(
+            entry.options.get(CONF_LIVE_TELEMETRY)
+            and entry.options.get(CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT) == DEFAULT_ENVIRONMENT
+        )
+        self._live_conditions: dict[str, LiveConditions] = {}
+        self._live_status: dict[str, MazdaLiveStatus] = {}
+        self._live_expiry: dict[str, asyncio.TimerHandle] = {}
+        self._live_task: asyncio.Task | None = None
+        self._live_stopping = False
+
+    @property
+    def _live_enabled(self) -> bool:
+        return getattr(self, "_live_opt_in", False)
+
+    @callback
+    def start_live_telemetry(self) -> None:
+        """Start the opted-in listener after the initial REST snapshot."""
+        if not self._live_enabled or not self.vehicles or self._live_task is not None:
+            return
+        self._live_stopping = False
+        session = self.client.live_telemetry(
+            self.vehicles, self._async_live_report, self._async_live_status
+        )
+        self._live_task = self.entry.async_create_background_task(
+            self.hass, session.run(), "Mazda live telemetry"
+        )
+        self.entry.async_on_unload(
+            self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STOP, self._async_stop_live_on_shutdown
+            )
+        )
+
+    async def _async_stop_live_on_shutdown(self, _event: Event) -> None:
+        await self.async_stop_live_telemetry()
+
+    async def async_stop_live_telemetry(self) -> None:
+        """Stop the listener and cancel any pending overlay expirations."""
+        stopping = self._live_stopping
+        self._live_stopping = True
+        for timer in self._live_expiry.values():
+            timer.cancel()
+        self._live_expiry.clear()
+        if (task := self._live_task) is None:
+            return
+        if not stopping and not task.done():
+            task.cancel()
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        if self._live_task is task:
+            self._live_task = None
+
+    @callback
+    def _async_live_status(self, car_id: str, status: MazdaLiveStatus) -> None:
+        self._live_status[car_id] = status
+
+    @callback
+    def _async_live_report(self, car_id: str, report: MazdaLiveReport) -> None:
+        if self._live_stopping or car_id not in self._live_conditions:
+            return
+        state = self._live_conditions[car_id]
+        accepted = state.observe_live(report.fields, report.observed_at, self.hass.loop.time())
+        if accepted:
+            self._schedule_live_expiry(car_id)
+            self._publish_live_condition(car_id, {".".join(path) for path in accepted})
+
+    @callback
+    def _schedule_live_expiry(self, car_id: str) -> None:
+        timer = self._live_expiry.pop(car_id, None)
+        if timer is not None:
+            timer.cancel()
+        oldest = self._live_conditions[car_id].oldest_undated_receipt
+        if oldest is not None:
+            interval = self.update_interval or timedelta(minutes=DEFAULT_SCAN_INTERVAL)
+            self._live_expiry[car_id] = self.hass.loop.call_at(
+                oldest + interval.total_seconds(), self._async_expire_live, car_id
+            )
+
+    @callback
+    def _async_expire_live(self, car_id: str) -> None:
+        self._live_expiry.pop(car_id, None)
+        interval = self.update_interval or timedelta(minutes=DEFAULT_SCAN_INTERVAL)
+        if self._live_conditions[car_id].expire(
+            self.hass.loop.time(), interval.total_seconds()
+        ):
+            self._publish_live_condition(car_id)
+        self._schedule_live_expiry(car_id)
+
+    @callback
+    def _publish_live_condition(
+        self, car_id: str, observed_fields: set[str] | None = None
+    ) -> None:
+        condition = self._live_conditions[car_id].condition()
+        if condition is None:
+            return
+        data = dict(self.data or {})
+        data[car_id] = self._apply_optimistic_hold(
+            car_id, condition, observed_fields=observed_fields or set()
+        )
+        self._track_charging({car_id: data[car_id]})
+        self._sync_charging_read(data)
+        self._publish_observation(data)
+
+    @callback
+    def _publish_observation(self, data: dict[str, VehicleCondition]) -> None:
+        """Publish between polls without resetting the schedule on live entries."""
+        if not self._live_enabled:
+            self.async_set_updated_data(data)
+            return
+        self.data = data
+        if not isinstance(self.last_exception, ConfigEntryAuthFailed):
+            self.last_update_success = True
+        self.async_update_listeners()
+
+    def live_telemetry_diagnostics(self, car_id: str) -> dict[str, Any]:
+        """Return the public connection state for diagnostics."""
+        if not self._live_enabled:
+            return {"state": "disabled", "rest_fallback": False}
+        status = self._live_status.get(car_id)
+        if status is None:
+            return {"state": "connecting", "rest_fallback": True}
+        return {
+            "state": status.state,
+            "rest_fallback": status.state != "connected",
+            "failure": status.failure,
+            "reports": status.reports,
+            "last_report_at": status.last_report_at,
+        }
+
+    async def async_shutdown(self) -> None:
+        """Stop polling and wait for integration-owned background tasks."""
+        await super().async_shutdown()
+        await self.async_stop_live_telemetry()
+        tasks = set(self._background_tasks)
+        if self._charging_read_task is not None:
+            tasks.add(self._charging_read_task)
+        self._sync_charging_read({})
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _async_maybe_refresh_vehicles(self) -> None:
         """Refresh the account vehicle list and reload when it changed.
@@ -326,7 +501,8 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         now = time.monotonic()
         first_fetch = not self.vehicles
         if (
-            self._last_vehicle_refresh is not None
+            not first_fetch
+            and self._last_vehicle_refresh is not None
             and now - self._last_vehicle_refresh < _VEHICLE_REFRESH_INTERVAL
         ):
             return
@@ -340,11 +516,8 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
             return
         if not vehicles:
             if first_fetch:
-                self.vehicles = []
-            else:
-                _LOGGER.warning(
-                    "Mazda account reported no vehicles; keeping the current list"
-                )
+                raise UpdateFailed("The Mazda account temporarily returned no vehicles")
+            _LOGGER.warning("Mazda account reported no vehicles; keeping the current list")
             return
         current = {vehicle.car_id for vehicle in self.vehicles}
         if first_fetch or {vehicle.car_id for vehicle in vehicles} == current:
@@ -359,31 +532,52 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         await self._async_maybe_refresh_vehicles()
 
         data: dict[str, VehicleCondition] = {}
+        fetch_starts: dict[str, float] = {}
         failures: list[tuple[str, MazdaError]] = []
         for vehicle in self.vehicles:
             try:
                 await self._async_maybe_fetch_capabilities(vehicle)
                 await self._async_maybe_fetch_battery_plan(vehicle)
+                fetch_started = time.monotonic()
                 condition = await self._async_fetch_condition(vehicle.car_id)
-                condition = await self._overlay_app_comfort(vehicle, condition)
-                data[vehicle.car_id] = self._apply_optimistic_hold(
-                    vehicle.car_id, condition
-                )
+                data[vehicle.car_id] = await self._overlay_app_comfort(vehicle, condition)
+                fetch_starts[vehicle.car_id] = fetch_started
             except (MazdaRateLimitError, MazdaAuthError):
                 raise
             except MazdaError as err:
                 failures.append((vehicle.car_id, err))
-                previous = (self.data or {}).get(vehicle.car_id)
-                if previous is not None:
-                    data[vehicle.car_id] = previous
                 _LOGGER.warning(
                     "Mazda condition fetch failed for %s: %s",
                     vehicle.car_id,
                     err,
                 )
 
+        # A command or another update can publish while a later vehicle is
+        # fetched. Fall back to the currently published state at this point.
+        for vehicle_id, _ in failures:
+            previous = (self.data or {}).get(vehicle_id)
+            if previous is not None:
+                data[vehicle_id] = previous
         if not data and failures:
             raise failures[-1][1]
+        for vehicle_id, fetch_started in fetch_starts.items():
+            condition = data[vehicle_id]
+            live = self._live_conditions.get(vehicle_id) if self._live_enabled else None
+            if live is not None:
+                condition = live.condition() or condition
+            current = (self.data or {}).get(vehicle_id)
+            observed = _observation_millis(condition)
+            displayed = _observation_millis(current) if current is not None else None
+            if (
+                not self._live_enabled and observed is not None
+                and displayed is not None and observed < displayed
+            ):
+                data[vehicle_id] = current
+                continue
+            data[vehicle_id] = self._apply_optimistic_hold(
+                vehicle_id, condition, fetch_started=fetch_started,
+                observed_fields=set() if self._live_enabled else None,
+            )
         return data
 
     async def _async_maybe_fetch_capabilities(self, vehicle: Vehicle) -> None:
@@ -444,7 +638,7 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         switch the app shows. The server condition endpoint returns the same
         report already normalized the way the app displays it.
         """
-        if not self._uses_mqtt(vehicle):
+        if self._live_enabled or not self._uses_mqtt(vehicle):
             return condition
         try:
             app_condition = await self.client.get_vehicle_condition(
@@ -506,55 +700,88 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         return condition
 
     def _register_optimistic_hold(
-        self, vehicle_id: str, before: dict[str, Any], after: dict[str, Any]
+        self,
+        vehicle_id: str,
+        before: dict[str, Any],
+        after: dict[str, Any],
+        owner: str | None = None,
+        *,
+        observed_at: int | None = None,
     ) -> None:
-        """Remember the fields a command changed so reports cannot revert them."""
+        """Remember each field modified by a submitted command."""
         changes = _diff_paths(before, after)
         if not changes:
             return
-        expires = time.monotonic() + _OPTIMISTIC_HOLD_SECONDS
+        started = time.monotonic()
+        if observed_at is None and (timestamp := before["last_updated_timestamp"]) is not None:
+            observed_at = timestamp * 1000
         hold = self._optimistic_holds.setdefault(vehicle_id, {})
         for path, value in changes.items():
-            hold[path] = _OptimisticFieldHold(expires, value)
+            previous = hold.get(path)
+            observed = before
+            for part in path.split("."):
+                observed = observed.get(part) if isinstance(observed, dict) else None
+            hold[path] = _OptimisticFieldHold(
+                expires=started + _OPTIMISTIC_HOLD_SECONDS,
+                value=value,
+                owner=owner,
+                started=started,
+                observed=previous.observed if previous else observed,
+                observed_at=observed_at,
+                previous_hold=previous,
+            )
         self._optimistic_pending.setdefault(vehicle_id, set()).update(changes)
 
     def _apply_optimistic_hold(
-        self, vehicle_id: str, condition: VehicleCondition
+        self,
+        vehicle_id: str,
+        condition: VehicleCondition,
+        *,
+        fetch_started: float | None = None,
+        observed_fields: set[str] | None = None,
     ) -> VehicleCondition:
-        """Keep the optimistic values until the vehicle confirms them.
-
-        Each field has its own window: a value the vehicle never confirms
-        expires when that window closes, and its unconfirmed mark keeps the
-        previous-condition merge from restoring it. A report that carries the
-        field clears the mark.
-        """
+        """Preserve held fields and remember real observations for rollback."""
         hold = self._optimistic_holds.get(vehicle_id)
         masked: set[str] = set()
-        if hold is not None:
+        if hold:
+            condition = condition.model_copy(deep=True)
             now = time.monotonic()
-            remaining: dict[str, _OptimisticFieldHold] = {}
-            for path, entry in hold.items():
+            timestamp = _observation_millis(condition)
+            for path, entry in tuple(hold.items()):
                 if now >= entry.expires:
+                    del hold[path]
                     continue
                 try:
-                    if _path_get(condition, path) == entry.value:
-                        continue
+                    value = _path_get(condition, path)
+                    began_after_hold = fetch_started is None or fetch_started >= entry.started
+                    advances_report = (
+                        timestamp is None
+                        or entry.observed_at is None
+                        or timestamp > entry.observed_at
+                    )
+                    reported = (
+                        began_after_hold and advances_report
+                        if observed_fields is None
+                        else began_after_hold and path in observed_fields
+                    )
+                    if value is not None and reported:
+                        entry.observed = value
+                        entry.observed_at = timestamp
+                        entry.received_observation = True
+                        if value == entry.value:
+                            del hold[path]
+                            continue
                     _path_set(condition, path, entry.value)
                 except AttributeError:
-                    self._optimistic_pending.get(vehicle_id, set()).discard(path)
+                    del hold[path]
                     continue
-                self._optimistic_pending.setdefault(vehicle_id, set()).add(path)
-                remaining[path] = entry
                 masked.add(path)
-            if remaining:
-                self._optimistic_holds[vehicle_id] = remaining
-            else:
+            if not hold:
                 self._optimistic_holds.pop(vehicle_id, None)
+
         pending = self._optimistic_pending.get(vehicle_id)
         if pending:
-            for path in list(pending):
-                if path in masked:
-                    continue
+            for path in pending - masked:
                 try:
                     if _path_get(condition, path) is not None:
                         pending.discard(path)
@@ -569,51 +796,41 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         vehicle = next(
             (item for item in self.vehicles if item.car_id == vehicle_id), None
         )
+        if self._live_enabled:
+            requested_at = self.hass.loop.time()
+            condition = await self.client.get_vehicle_condition(
+                vehicle_id, vin=vehicle.vin if vehicle is not None else None
+            )
+            state = self._live_conditions.setdefault(vehicle_id, LiveConditions())
+            accepted = state.observe_rest(condition, requested_at)
+            merged = state.condition() or condition
+            self._apply_optimistic_hold(
+                vehicle_id, merged, fetch_started=requested_at,
+                observed_fields={".".join(path) for path in accepted},
+            )
+            return merged
         if vehicle is not None and self._uses_mqtt(vehicle):
             try:
-                condition = await self.client.mqtt_condition(
-                    vehicle_id, vin=vehicle.vin
-                )
-                return self._merge_condition(vehicle_id, condition)
+                condition = await self.client.mqtt_condition(vehicle_id, vin=vehicle.vin)
             except (MazdaRateLimitError, MazdaAuthError):
                 raise
-            except MazdaError as err:
-                if getattr(err, "code", None) in _CA_TOKEN_ERROR_CODES and (
-                    await self._async_refresh_session_for_mqtt(err)
+            except MazdaAPIError as err:
+                if (
+                    err.code in _CA_TOKEN_ERROR_CODES
+                    and (err.status_code is None or err.status_code < 500)
                 ):
-                    try:
-                        condition = await self.client.mqtt_condition(
-                            vehicle_id, vin=vehicle.vin
-                        )
-                        return self._merge_condition(vehicle_id, condition)
-                    except (MazdaRateLimitError, MazdaAuthError):
-                        raise
-                    except MazdaError as retry_err:
-                        err = retry_err
-                _LOGGER.warning(
-                    "Mazda MQTT telemetry unavailable for %s (%s); using the "
-                    "REST condition endpoint",
-                    vehicle_id,
-                    err,
-                )
+                    error = MazdaAuthError(str(err), status_code=err.status_code, code=err.code)
+                    error._request_session = err._request_session
+                    raise error from err
+                _LOGGER.warning("Mazda MQTT unavailable (%s); using REST", err)
+            except MazdaError as err:
+                _LOGGER.warning("Mazda MQTT unavailable (%s); using REST", err)
+            else:
+                return self._merge_condition(vehicle_id, condition)
         condition = await self.client.get_vehicle_condition(
             vehicle_id, vin=vehicle.vin if vehicle is not None else None
         )
         return self._merge_condition(vehicle_id, condition)
-
-    async def _async_refresh_session_for_mqtt(self, err: Exception) -> bool:
-        """Refresh the session when the CA gateway rejects it.
-
-        The coordinator only decides that a refresh is justified here; the SDK
-        owns the per-client refresh window and single-flight behavior.
-        """
-        if not getattr(self.client, "refresh_token", None):
-            return False
-        _LOGGER.warning(
-            "Mazda MQTT token rejected (%s); refreshing the session and retrying",
-            err,
-        )
-        return await self._async_refresh_tokens(force=True)
 
     def _merge_condition(
         self, vehicle_id: str, condition: VehicleCondition
@@ -664,11 +881,9 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         """
         if current is None:
             return True
-        if condition.last_updated_timestamp is None:
-            return True
-        if current.last_updated_timestamp is None:
-            return True
-        return condition.last_updated_timestamp > current.last_updated_timestamp
+        old = _observation_millis(current)
+        new = _observation_millis(condition)
+        return old is None or new is None or new > old
 
     def _uses_mqtt(self, vehicle: Vehicle) -> bool:
         """Return whether this vehicle should use the MQTT telemetry path.
@@ -704,42 +919,37 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         _LOGGER.debug("Mazda access token close to expiry; refreshing proactively")
         await self._async_refresh_tokens()
 
-    async def _async_refresh_tokens(self, force: bool = False) -> bool:
-        """Refresh the international session and persist the new tokens.
-
-        The SDK decides whether a request actually happens (its throttle may
-        return the current session); success is reported only when the access
-        token changed, so callers never retry an unchanged session.
-        """
+    async def _async_refresh_tokens(
+        self,
+        force: bool = False,
+        *,
+        rejected_session: tuple[str | None, str | None] | None = None,
+    ) -> bool:
+        """Recover the session and persist a changed token or companion credential."""
         refresh = getattr(self.client, "refresh_tokens", None)
         if refresh is None or not getattr(self.client, "refresh_token", None):
             return False
 
-        previous_access_token = getattr(self.client, "access_token", None)
-        try:
-            token = await refresh(force=force)
-        except MazdaError as err:
-            _LOGGER.error("Mazda token refresh failed: %s", err)
-            return False
-
-        if token.access_token == previous_access_token:
-            _LOGGER.debug(
-                "Mazda token refresh kept the current access token; treating it "
-                "as not refreshed"
-            )
-            return False
-
-        self.hass.config_entries.async_update_entry(
-            self.entry,
-            data={
-                **self.entry.data,
-                CONF_ACCESS_TOKEN: token.access_token,
-                CONF_REFRESH_TOKEN: token.refresh_token
-                or self.entry.data.get(CONF_REFRESH_TOKEN, ""),
-                CONF_CAC_TOKEN: token.cac_token or self.entry.data.get(CONF_CAC_TOKEN, ""),
-            },
+        previous_session = (
+            getattr(self.client, "access_token", None),
+            getattr(self.client, "cac_token", None),
         )
-        return True
+        if rejected_session is None:
+            token = await refresh(force=force)
+        else:
+            token = await refresh(force=force, rejected_session=rejected_session)
+
+        updates = {
+            CONF_ACCESS_TOKEN: token.access_token,
+            CONF_REFRESH_TOKEN: token.refresh_token
+            or self.entry.data.get(CONF_REFRESH_TOKEN, ""),
+            CONF_CAC_TOKEN: token.cac_token or self.entry.data.get(CONF_CAC_TOKEN, ""),
+        }
+        if any(self.entry.data.get(key) != value for key, value in updates.items()):
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, **updates}
+            )
+        return (token.access_token, token.cac_token) != (rejected_session or previous_session)
 
     def _raise_rate_limited(self, err: MazdaRateLimitError) -> NoReturn:
         """Raise UpdateFailed, deferring the next refresh past the normal cadence.
@@ -779,14 +989,26 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         failed call once. Re-raises the original error when the session cannot
         be refreshed.
         """
+        started_session = (
+            getattr(self.client, "access_token", None),
+            getattr(self.client, "cac_token", None),
+        )
         try:
             return await action()
         except (MazdaCommandAuthError, MazdaCommandNotReady):
             # A command PIN rejection or a not-ready command is not a session
             # problem: replaying it can consume a second PIN attempt.
             raise
-        except MazdaAuthError:
-            if not await self._async_refresh_tokens(force=True):
+        except MazdaAuthError as original:
+            try:
+                renewed = await self._async_refresh_tokens(
+                    force=True, rejected_session=original._request_session or started_session
+                )
+            except MazdaError as error:
+                if _is_temporary_error(error):
+                    raise
+                raise original from error
+            if not renewed:
                 raise
             return await action()
 
@@ -826,28 +1048,15 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
 
     async def _async_update_data(self) -> dict[str, VehicleCondition]:
         """Fetch data from the Mazda API."""
-        await self._async_maybe_refresh_tokens()
         try:
-            data = await self._async_fetch()
+            await self._async_maybe_refresh_tokens()
+            data = await self._async_with_session_retry(self._async_fetch)
         except MazdaRateLimitError as err:
             self._raise_rate_limited(err)
+        except (MazdaCommandAuthError, MazdaCommandNotReady) as err:
+            raise UpdateFailed(f"Error fetching Mazda data: {err}") from err
         except MazdaAuthError as err:
-            _LOGGER.warning("Mazda authentication failed, attempting token refresh")
-            if await self._async_refresh_tokens(force=True):
-                try:
-                    data = await self._async_fetch()
-                except MazdaRateLimitError as retry_err:
-                    self._raise_rate_limited(retry_err)
-                except MazdaAuthError as retry_err:
-                    raise ConfigEntryAuthFailed(
-                        "Authentication token expired"
-                    ) from retry_err
-                except MazdaError as retry_err:
-                    raise UpdateFailed(
-                        f"Error fetching Mazda data after token refresh: {retry_err}"
-                    ) from retry_err
-            else:
-                raise ConfigEntryAuthFailed("Authentication token expired") from err
+            raise ConfigEntryAuthFailed("Authentication token expired") from err
         except MazdaError as err:
             _LOGGER.error("Error communicating with Mazda API: %s", err)
             raise UpdateFailed(f"Error fetching Mazda data: {err}") from err
@@ -932,8 +1141,11 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                     return
                 for vehicle_id in charging:
                     try:
+                        fetch_started = time.monotonic()
                         condition = await self._async_fetch_condition(vehicle_id)
-                        await self._async_apply_condition(vehicle_id, condition)
+                        await self._async_apply_condition(
+                            vehicle_id, condition, fetch_started=fetch_started
+                        )
                     except (MazdaError, HomeAssistantError) as err:
                         _LOGGER.warning(
                             "Mazda charging read failed for %s: %s",
@@ -953,21 +1165,25 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                 self._charging_read_stop = None
 
     async def _async_apply_condition(
-        self, vehicle_id: str, condition: VehicleCondition
+        self, vehicle_id: str, condition: VehicleCondition, *, fetch_started: float | None = None
     ) -> None:
         """Merge and publish one fresh vehicle condition."""
-        condition = self._merge_condition(vehicle_id, condition)
+        if not self._live_enabled:
+            condition = self._merge_condition(vehicle_id, condition)
         vehicle = next(
             (item for item in self.vehicles if item.car_id == vehicle_id), None
         )
         if vehicle is not None:
             condition = await self._overlay_app_comfort(vehicle, condition)
-        condition = self._apply_optimistic_hold(vehicle_id, condition)
+        condition = self._apply_optimistic_hold(
+            vehicle_id, condition, fetch_started=fetch_started,
+            observed_fields=set() if self._live_enabled else None,
+        )
         data = dict(self.data or {})
         data[vehicle_id] = condition
         self._track_charging(data)
         self._sync_charging_read(data, start=False)
-        self.async_set_updated_data(data)
+        self._publish_observation(data)
 
     def _vehicle_command_lock(self, vehicle_id: str) -> asyncio.Lock:
         """Return the per-vehicle command lock, creating it on first use."""
@@ -1065,17 +1281,19 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
 
         applied_optimistic = False
 
+        current = (self.data or {}).get(vehicle_id)
         if optimistic_update is not None and current is not None:
             try:
                 before = current.model_dump()
                 updated = optimistic_update(current.model_copy(deep=True))
                 data = dict(self.data or {})
                 data[vehicle_id] = updated
-                self.async_set_updated_data(data)
-                applied_optimistic = True
                 self._register_optimistic_hold(
-                    vehicle_id, before, updated.model_dump()
+                    vehicle_id, before, updated.model_dump(), command_id,
+                    observed_at=_observation_millis(current),
                 )
+                self._publish_observation(data)
+                applied_optimistic = True
             except Exception:  # noqa: BLE001 - never break the command
                 _LOGGER.exception("Mazda optimistic state update failed")
 
@@ -1091,9 +1309,9 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                 is_done,
                 applied_optimistic=applied_optimistic,
             )
-        except HomeAssistantError:
-            if applied_optimistic and current is not None:
-                self._restore_condition(vehicle_id, current)
+        except _CommandRejected:
+            if applied_optimistic:
+                self._restore_condition(vehicle_id, command_id)
             raise
 
     async def _async_confirm_stateless_command(
@@ -1114,52 +1332,77 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         loop = asyncio.get_running_loop()
         deadline = loop.time() + min(timeout, _STATELESS_COMMAND_TIMEOUT)
 
-        while True:
-            result = await self._async_with_session_retry(
-                lambda: self.client.control_result_status(vehicle_id, command_id)
-            )
-
-            if result.status is CommandResultStatus.FAILED:
-                _raise_command_failure(result)
-
-            if result.status in (
+        while loop.time() < deadline:
+            result = await self._async_read_command_result(vehicle_id, command_id, deadline)
+            if result is None or result.status in (
                 CommandResultStatus.SUCCESS,
                 CommandResultStatus.ALREADY_DONE,
             ):
                 return
+            await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
 
-            if loop.time() >= deadline:
-                _LOGGER.debug(
-                    "Mazda stateless command %s still pending after %.0fs; "
-                    "returning",
-                    command_id,
-                    min(timeout, _STATELESS_COMMAND_TIMEOUT),
-                )
-                return
+    async def _async_read_command_result(
+        self, vehicle_id: str, command_id: str, deadline: float
+    ) -> CommandResult | None:
+        """Query a submitted command within its confirmation budget."""
+        loop = asyncio.get_running_loop()
+        while loop.time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    result = await self._async_with_session_retry(
+                        lambda: self.client.control_result_status(vehicle_id, command_id)
+                    )
+            except TimeoutError:
+                return None
+            except MazdaRateLimitError as error:
+                delay = error.retry_after
+                if delay is None or delay <= 0 or loop.time() + delay >= deadline:
+                    return None
+                await asyncio.sleep(delay)
+            except MazdaError as error:
+                if _is_temporary_error(error):
+                    return CommandResult(status=CommandResultStatus.PENDING)
+                raise
+            else:
+                if result.status is CommandResultStatus.FAILED:
+                    _raise_command_failure(result)
+                return result
+        return None
 
-            await asyncio.sleep(interval)
-
-    def _restore_condition(
-        self, vehicle_id: str, condition: VehicleCondition
-    ) -> None:
-        """Undo an optimistic update after a command failure.
-
-        The snapshot is only restored when no newer report has replaced it, so
-        a fresh condition that arrived while polling is never discarded.
-        """
-        self._optimistic_holds.pop(vehicle_id, None)
+    def _restore_condition(self, vehicle_id: str, command_id: str) -> None:
+        """Revert fields still held by the rejected command."""
+        hold = self._optimistic_holds.get(vehicle_id)
         data = dict(self.data or {})
         current = data.get(vehicle_id)
-        if current is None:
+        if not hold or current is None:
             return
-        if (
-            current.last_updated_timestamp is not None
-            and condition.last_updated_timestamp is not None
-            and current.last_updated_timestamp != condition.last_updated_timestamp
-        ):
-            return
-        data[vehicle_id] = condition
-        self.async_set_updated_data(data)
+        restored = current.model_copy(deep=True)
+        changed = False
+        now = time.monotonic()
+        pending = self._optimistic_pending.get(vehicle_id, set())
+        for path, entry in tuple(hold.items()):
+            if entry.owner != command_id:
+                continue
+            if (
+                entry.previous_hold is not None
+                and now < entry.previous_hold.expires
+                and not entry.received_observation
+            ):
+                hold[path] = entry.previous_hold
+                value = entry.previous_hold.value
+            else:
+                del hold[path]
+                value = entry.observed
+                pending.discard(path)
+            _path_set(restored, path, value)
+            changed = True
+        if not hold:
+            self._optimistic_holds.pop(vehicle_id, None)
+        if not pending:
+            self._optimistic_pending.pop(vehicle_id, None)
+        if changed:
+            data[vehicle_id] = restored
+            self._publish_observation(data)
 
     def vehicle_uses_mqtt(self, car_id: str) -> bool:
         """Return whether a vehicle reports telemetry over MQTT."""
@@ -1194,28 +1437,42 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
         next_condition_at = 0.0
         condition_changed = False
 
-        while True:
-            result = await self._async_with_session_retry(
-                lambda: self.client.control_result_status(vehicle_id, command_id)
-            )
-            if result.status is CommandResultStatus.FAILED:
-                _raise_command_failure(result)
+        while loop.time() < deadline:
+            result = await self._async_read_command_result(vehicle_id, command_id, deadline)
+            if result is None:
+                return
 
             now = loop.time()
             if now >= next_condition_at:
-                condition = await self._async_fetch_condition(vehicle_id)
-                condition = self._apply_optimistic_hold(vehicle_id, condition)
                 next_condition_at = now + condition_interval
-                current = (self.data or {}).get(vehicle_id)
-                if self._condition_is_fresh(condition, current):
-                    data = dict(self.data or {})
-                    data[vehicle_id] = condition
-                    self.async_set_updated_data(data)
-                if (
-                    condition.last_updated_timestamp is not None
-                    and condition.last_updated_timestamp != previous_last_updated
-                ):
-                    condition_changed = True
+                fetch_started = time.monotonic()
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        condition = await self._async_with_session_retry(
+                            lambda: self._async_fetch_condition(vehicle_id)
+                        )
+                except (TimeoutError, MazdaRateLimitError):
+                    return
+                except MazdaError as err:
+                    if not _is_temporary_error(err):
+                        raise
+                else:
+                    current = (self.data or {}).get(vehicle_id)
+                    if (
+                        condition != current if self._live_enabled
+                        else self._condition_is_fresh(condition, current)
+                    ):
+                        condition = self._apply_optimistic_hold(
+                            vehicle_id, condition, fetch_started=fetch_started,
+                            observed_fields=set() if self._live_enabled else None,
+                        )
+                        data = dict(self.data or {})
+                        data[vehicle_id] = condition
+                        self._publish_observation(data)
+                        condition_changed = condition_changed or (
+                            condition.last_updated_timestamp is not None
+                            and condition.last_updated_timestamp != previous_last_updated
+                        )
 
             if result.status in (
                 CommandResultStatus.SUCCESS,
@@ -1228,20 +1485,4 @@ class MazdaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditio
                 if state_done and confirmed:
                     return
 
-            if loop.time() >= deadline:
-                if applied_optimistic:
-                    _LOGGER.debug(
-                        "Mazda command %s is still pending after %.0fs; keeping "
-                        "the optimistic state until the next poll",
-                        command_id,
-                        effective_timeout,
-                    )
-                else:
-                    _LOGGER.warning(
-                        "Mazda command %s timed out before the vehicle reported "
-                        "new data",
-                        command_id,
-                    )
-                return
-
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))

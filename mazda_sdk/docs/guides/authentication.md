@@ -168,7 +168,12 @@ it derives it from the private key.
 ```python
 if client.access_token_expires_soon():          # JWT exp within five minutes
     await client.refresh_tokens()
-await client.refresh_tokens(force=True)         # after an authentication rejection
+attempted_token = client.access_token
+try:
+    vehicles = await client.get_vehicles()
+except MazdaAuthError:
+    await client.refresh_tokens(force=True, rejected_token=attempted_token)
+    vehicles = await client.get_vehicles()
 ```
 
 - `access_token_expires_soon(margin_seconds=300)` parses the JWT `exp` claim lazily, so it works on
@@ -179,7 +184,8 @@ await client.refresh_tokens(force=True)         # after an authentication reject
 - A refresh is single-flight (concurrent callers share one outcome) and runs proactively when the
   access token is about to expire. A failed attempt also occupies the window, like the app
   interceptor does.
-- `force=True` bypasses the window after a `MazdaAuthError`.
+- `force=True` bypasses the window after a `MazdaAuthError`. Passing `rejected_token` lets the
+  SDK reuse the current session when another request has already rotated the rejected token.
 - Omitted fields in the refresh response keep their previous values; when the response carries no
   new CAC token the SDK logs a warning and the CA/MQTT bootstrap keeps the previous token. A
   successful refresh invalidates the cached MQTT auth token.
@@ -191,8 +197,8 @@ await client.refresh_tokens(force=True)         # after an authentication reject
 await client.logout()
 ```
 
-The local session (`access_token`, `refresh_token`, `cac_token`, `rc_token`, expiry) is cleared
-even when the remote call fails. Without an access token the call is a no-op. The logout request is
+The local credentials and cached control and MQTT credentials are cleared even when the remote
+call fails. A refresh started under the previous session cannot restore it. Without an access token the call is a no-op. The logout request is
 recovered from the app and **not verified live**
 ([reference](../reference/api.md#58-logout-unverified)).
 

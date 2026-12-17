@@ -1,5 +1,6 @@
 """Climate platform for Mazda integration."""
 
+import math
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -13,9 +14,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoredExtraData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER, DEFAULT_MODEL
 from .const import DOMAIN
 from .coordinator import MazdaDataUpdateCoordinator
 from .mazda import MazdaError, MazdaClient
@@ -24,6 +25,7 @@ from .runtime_data import MazdaConfigEntry
 
 # Coordinator is used to centralize the data updates
 PARALLEL_UPDATES = 0
+_TARGET_KEY = "selected_target_temperature"
 
 
 async def async_setup_entry(
@@ -45,7 +47,7 @@ async def async_setup_entry(
     )
 
 class MazdaCabinClimateEntity(
-    CoordinatorEntity[MazdaDataUpdateCoordinator], ClimateEntity
+    CoordinatorEntity[MazdaDataUpdateCoordinator], ClimateEntity, RestoreEntity
 ):
     """Cabin climate control for international vehicles."""
 
@@ -73,6 +75,24 @@ class MazdaCabinClimateEntity(
         # The car reports no target temperature while the climate is off, so
         # remember the last value requested from Home Assistant.
         self._last_target: float | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the selected target without sending a climate command."""
+        await super().async_added_to_hass()
+        previous = await self.async_get_last_extra_data()
+        if previous is not None:
+            value = previous.as_dict().get(_TARGET_KEY)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                self._last_target = float(value)
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        """Store the selected target independently of the reported state."""
+        return RestoredExtraData({_TARGET_KEY: self._last_target})
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -122,7 +142,7 @@ class MazdaCabinClimateEntity(
     def target_temperature(self) -> float | None:
         """Return the target temperature, preferring the remembered value while off."""
         cond = self._condition
-        if self.hvac_mode == HVACMode.OFF and self._last_target is not None:
+        if self.hvac_mode != HVACMode.HEAT_COOL and self._last_target is not None:
             return self._last_target
         reported = cond.climate.target_temperature_c if cond else None
         if reported is not None:
@@ -144,15 +164,13 @@ class MazdaCabinClimateEntity(
         temperature = float(temperature)
         mode = kwargs.get(ATTR_HVAC_MODE)
         self._last_target = temperature
-        if mode == HVACMode.OFF:
-            if self.hvac_mode == HVACMode.OFF:
-                self.async_write_ha_state()
-                return
-            await self._async_send(False, temperature)
-            return
-        if mode is None and self.hvac_mode == HVACMode.OFF:
-            # Only remember the value; do not start the climate by surprise.
+        if self.hass is not None:
             self.async_write_ha_state()
+        if mode == HVACMode.OFF:
+            if self.hvac_mode != HVACMode.OFF:
+                await self._async_send(False, temperature)
+            return
+        if mode is None and self.hvac_mode != HVACMode.HEAT_COOL:
             return
         await self._async_send(True, temperature)
 
@@ -167,7 +185,6 @@ class MazdaCabinClimateEntity(
         await self._async_send(False, self.target_temperature or 21.0)
 
     async def _async_send(self, enabled: bool, temperature: float) -> None:
-        self._last_target = temperature
         if self._read_only:
             raise HomeAssistantError(
                 "MQTT vehicles are read-only; enable the experimental MQTT "

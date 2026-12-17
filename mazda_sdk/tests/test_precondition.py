@@ -156,10 +156,13 @@ def test_next_slot_moves_to_the_next_weekday_when_the_lead_has_passed():
 
 
 @pytest.mark.asyncio
-async def test_skip_and_undo_round_trip():
+async def test_skip_and_undo_round_trip(monkeypatch):
     preconditioner, _, _, _ = _preconditioner()
     fixed = datetime(2026, 11, 9, 7, 30, tzinfo=timezone.utc)
-    preconditioner.next_departure = lambda now=None, include_skipped=False: fixed
+    monkeypatch.setattr(
+        "custom_components.mazda_6e_cx6.precondition.dt_util.now",
+        lambda: fixed - timedelta(hours=1),
+    )
     preconditioner.settings.update(enabled=True, lead=15)
 
     await preconditioner.async_skip_next()
@@ -281,10 +284,13 @@ async def test_start_sends_the_profile_steps():
 
 
 @pytest.mark.asyncio
-async def test_skip_fires_the_event_with_the_departure():
+async def test_skip_fires_the_event_with_the_departure(monkeypatch):
     preconditioner, _, hass, _ = _preconditioner()
     fixed = datetime(2026, 11, 9, 7, 30, tzinfo=timezone.utc)
-    preconditioner.next_departure = lambda now=None, include_skipped=False: fixed
+    monkeypatch.setattr(
+        "custom_components.mazda_6e_cx6.precondition.dt_util.now",
+        lambda: fixed - timedelta(hours=1),
+    )
     preconditioner.settings.update(enabled=True, lead=15)
 
     await preconditioner.async_skip_next(source="test")

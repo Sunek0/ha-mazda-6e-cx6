@@ -6,12 +6,20 @@ from email.utils import parsedate_to_datetime
 
 class MazdaError(Exception):
     """Base exception for all Mazda SDK errors."""
-    pass
+
+    # Request credentials support recovery without appearing in Exception args.
+    _request_session: tuple[str | None, str | None] | None = None
 
 
 class MazdaAuthError(MazdaError):
     """Raised when authentication or token validation fails."""
-    pass
+
+    def __init__(
+        self, message: str, status_code: int | None = None, code: str | int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
 
 class MazdaAPIError(MazdaError):

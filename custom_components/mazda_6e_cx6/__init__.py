@@ -2,6 +2,7 @@
 
 import logging
 import secrets
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
@@ -340,56 +341,76 @@ async def async_setup_entry(hass: HomeAssistant, entry: MazdaConfigEntry) -> boo
         hass.config_entries.async_update_entry(entry, data=data_updates)
 
     client = _build_client(hass, entry)
-    coordinator = MazdaDataUpdateCoordinator(
-        hass,
-        entry,
-        client,
-        update_interval=timedelta(
-            minutes=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-        ),
-    )
-
-    charging = ChargingSessionManager(_charging_store(hass, entry))
-    await charging.async_load()
-    coordinator.charging = charging
-
-    # Fetch initial data
-    await coordinator.async_config_entry_first_refresh()
-    await _async_migrate_registry(hass, entry, coordinator.vehicles)
-    vehicle_ids = [vehicle.car_id for vehicle in coordinator.vehicles]
-    if list(entry.data.get(CONF_VEHICLE_IDS) or []) != vehicle_ids:
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_VEHICLE_IDS: vehicle_ids}
+    coordinator = None
+    runtime_attached = False
+    platforms_started = False
+    try:
+        coordinator = MazdaDataUpdateCoordinator(
+            hass,
+            entry,
+            client,
+            update_interval=timedelta(
+                minutes=entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+            ),
         )
 
-    entry.runtime_data = MazdaRuntimeData(
-        client=client,
-        coordinator=coordinator,
-        charging=charging,
-    )
+        charging = ChargingSessionManager(_charging_store(hass, entry))
+        await charging.async_load()
+        coordinator.charging = charging
 
-    if entry.data.get(CONF_PRIVATE_KEY):
-        for vehicle in coordinator.vehicles:
-            if coordinator.vehicle_uses_mqtt(
-                vehicle.car_id
-            ) and not mqtt_controls_enabled(coordinator):
-                continue
-            preconditioner = Preconditioner(
-                hass,
-                coordinator,
-                vehicle.car_id,
-                lambda vid=vehicle.car_id: plans_from_entry(entry, vid),
+        # Fetch initial data
+        await coordinator.async_config_entry_first_refresh()
+        await _async_migrate_registry(hass, entry, coordinator.vehicles)
+        vehicle_ids = [vehicle.car_id for vehicle in coordinator.vehicles]
+        if list(entry.data.get(CONF_VEHICLE_IDS) or []) != vehicle_ids:
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_VEHICLE_IDS: vehicle_ids}
             )
-            await preconditioner.async_load()
-            coordinator.preconditioners[vehicle.car_id] = preconditioner
-    coordinator.plan_titles = _plan_titles(entry)
-    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
+        if entry.data.get(CONF_PRIVATE_KEY):
+            for vehicle in coordinator.vehicles:
+                if coordinator.vehicle_uses_mqtt(
+                    vehicle.car_id
+                ) and not mqtt_controls_enabled(coordinator):
+                    continue
+                preconditioner = Preconditioner(
+                    hass,
+                    coordinator,
+                    vehicle.car_id,
+                    lambda vid=vehicle.car_id: plans_from_entry(entry, vid),
+                )
+                coordinator.preconditioners[vehicle.car_id] = preconditioner
+                await preconditioner.async_load()
+        coordinator.plan_titles = _plan_titles(entry)
 
-    platforms = _platforms(entry)
-    _LOGGER.debug(
-        "Mazda setting up platforms: %s", [platform.value for platform in platforms]
-    )
-    await hass.config_entries.async_forward_entry_setups(entry, platforms)
+        entry.runtime_data = MazdaRuntimeData(
+            client=client,
+            coordinator=coordinator,
+            charging=charging,
+        )
+        runtime_attached = True
+
+        platforms = _platforms(entry)
+        _LOGGER.debug(
+            "Mazda setting up platforms: %s", [platform.value for platform in platforms]
+        )
+        platforms_started = True
+        await hass.config_entries.async_forward_entry_setups(entry, platforms)
+        coordinator.start_live_telemetry()
+    except BaseException:
+        if platforms_started:
+            with suppress(Exception):
+                await hass.config_entries.async_unload_platforms(entry, platforms)
+        if coordinator is not None:
+            await coordinator.async_shutdown()
+            for preconditioner in coordinator.preconditioners.values():
+                with suppress(Exception):
+                    await preconditioner.async_unload()
+        if runtime_attached:
+            del entry.runtime_data
+        await client.close()
+        raise
+
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
 
     return True
 
@@ -423,6 +444,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: MazdaConfigEntry) -> bo
     unload_ok = await hass.config_entries.async_unload_platforms(entry, _platforms(entry))
 
     if unload_ok:
+        await entry.runtime_data.coordinator.async_shutdown()
         await entry.runtime_data.client.close()
 
     return unload_ok

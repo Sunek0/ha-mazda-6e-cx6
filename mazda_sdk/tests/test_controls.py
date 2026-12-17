@@ -1,5 +1,6 @@
 """Unit tests for the Mazda control entities without a full Home Assistant."""
 
+import asyncio
 from datetime import datetime, time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -352,3 +353,36 @@ async def test_battery_preheat_time_with_malformed_end_data_is_unknown():
     entity = MazdaBatteryPreheatTime(coordinator, VEHICLE)
 
     assert entity.native_value is None
+
+
+async def test_climate_restores_only_selected_target_per_vehicle(monkeypatch):
+    from homeassistant.helpers.restore_state import RestoreEntity
+
+    target = {}
+    sent = _FakeClient()
+    coordinator = _FakeCoordinator(_condition(power_on=None, target_temperature=22.0), sent)
+    first = _entity_without_state(MazdaCabinClimateEntity(coordinator, VEHICLE))
+    await first.async_set_temperature(temperature=19.5)
+    assert sent.calls == []
+    target[first.unique_id] = first.extra_restore_state_data
+
+    async def restore_extra_data(self):
+        return target.get(self.unique_id)
+
+    monkeypatch.setattr(RestoreEntity, "async_get_last_extra_data", restore_extra_data)
+    monkeypatch.setattr(
+        "homeassistant.helpers.update_coordinator.CoordinatorEntity.async_added_to_hass",
+        lambda self: asyncio.sleep(0),
+    )
+    reloaded = _entity_without_state(MazdaCabinClimateEntity(coordinator, VEHICLE))
+    other = MazdaCabinClimateEntity(
+        coordinator, SimpleNamespace(car_id="car-2", vin="other-test-vin", protocol_type=None)
+    )
+    await reloaded.async_added_to_hass()
+    await other.async_added_to_hass()
+
+    assert reloaded.target_temperature == 19.5
+    assert other.extra_restore_state_data.as_dict() == {"selected_target_temperature": None}
+    assert sent.calls == []
+    await reloaded.async_turn_on()
+    assert sent.calls == [("climate", "car-1", True, 19.5)]

@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,7 +12,7 @@ import time
 from datetime import timedelta
 from types import SimpleNamespace
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.mazda_6e_cx6.const import (
@@ -31,6 +32,7 @@ from custom_components.mazda_6e_cx6.mazda import (
     MazdaAPIError,
     MazdaAuthError,
     MazdaClient,
+    MazdaConnectionError,
     MazdaRateLimitError,
     Vehicle,
     VehicleCapabilities,
@@ -60,7 +62,12 @@ class _FakeIntlClient(MazdaClient):
         self.capabilities_error: Exception | None = None
         self.refresh_calls = 0
 
-    async def refresh_tokens(self, force: bool = False) -> AuthToken:
+    async def refresh_tokens(
+        self,
+        force: bool = False,
+        *,
+        rejected_session: tuple[str | None, str | None] | None = None,
+    ) -> AuthToken:
         self.refresh_calls += 1
         self.access_token = f"refreshed_token_{self.refresh_calls}"
         return AuthToken(
@@ -1140,3 +1147,246 @@ async def test_vehicle_list_refresh_keeps_the_list_inside_the_window_and_on_fail
     assert client.vehicle_calls == 1
     assert [vehicle.car_id for vehicle in coordinator.vehicles] == ["car-1"]
     assert reloads == []
+
+
+@pytest.mark.parametrize("proactive", [True, False])
+@pytest.mark.parametrize(
+    ("error", "retry_after"),
+    [
+        (MazdaConnectionError("offline"), None),
+        (MazdaAPIError("unavailable", status_code=503), None),
+        (MazdaRateLimitError("wait", status_code=429, retry_after=600), 600),
+    ],
+)
+async def test_temporary_token_refresh_failures_leave_entry_retryable(proactive, error, retry_after):
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator.update_interval = timedelta(minutes=5)
+    client.access_token_expires_soon = lambda: proactive
+    client.refresh_tokens = AsyncMock(side_effect=error)
+    coordinator._async_fetch = AsyncMock(side_effect=MazdaAuthError("token rejected"))
+
+    with pytest.raises(UpdateFailed) as caught:
+        await coordinator._async_update_data()
+
+    assert caught.value.retry_after == retry_after
+    assert client.refresh_tokens.await_count == 1
+    assert coordinator._async_fetch.await_count == (0 if proactive else 1)
+
+
+async def test_rejected_refresh_requests_reauthentication():
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    client.access_token_expires_soon = lambda: False
+    client.refresh_tokens = AsyncMock(side_effect=MazdaAuthError("refresh rejected"))
+    coordinator._async_fetch = AsyncMock(side_effect=MazdaAuthError("token rejected"))
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+
+
+async def test_initial_empty_vehicle_list_retries_and_can_recover(monkeypatch):
+    client = _VehicleListClient([])
+    coordinator, reloads = _vehicle_coordinator(client)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    with pytest.raises(UpdateFailed, match="no vehicles"):
+        await coordinator._async_maybe_refresh_vehicles()
+
+    now += _VEHICLE_REFRESH_INTERVAL + 1
+    client.vehicles = [Vehicle(car_id="car-1", vin="test-vin")]
+    await coordinator._async_maybe_refresh_vehicles()
+    assert [vehicle.car_id for vehicle in coordinator.vehicles] == ["car-1"]
+
+    now += _VEHICLE_REFRESH_INTERVAL + 1
+    client.vehicles = []
+    await coordinator._async_maybe_refresh_vehicles()
+    assert [vehicle.car_id for vehicle in coordinator.vehicles] == ["car-1"]
+    assert not reloads
+
+
+@pytest.mark.parametrize("optimistic", [False, True])
+async def test_transient_confirmation_error_does_not_resend(optimistic):
+    client = _FakeIntlClient([])
+    current = VehicleCondition(
+        car_id="car-1", vin="", climate=ClimateCondition(power_on=False)
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+    client.control_result_status = AsyncMock(side_effect=MazdaConnectionError("offline"))
+    submit = AsyncMock(return_value="cmd-1")
+
+    def change(condition):
+        condition.climate.power_on = True
+        return condition
+
+    await coordinator.async_execute_command(
+        "car-1", submit, optimistic_update=change if optimistic else None,
+        timeout=0.01, interval=0.001,
+    )
+
+    submit.assert_awaited_once()
+    client.control_result_status.assert_awaited()
+    assert coordinator.data["car-1"].climate.power_on is optimistic
+
+
+@pytest.mark.parametrize("has_new_target", [False, True])
+async def test_rejected_command_rolls_back_only_its_fields(has_new_target):
+    client = _FakeIntlClient([])
+    original = VehicleCondition(
+        car_id="car-1", vin="", climate=ClimateCondition(power_on=False, target_temperature_c=20),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": original})
+    earlier = original.model_copy(deep=True)
+    earlier.climate.power_on = True
+    coordinator._register_optimistic_hold(
+        "car-1", original.model_dump(), earlier.model_dump(), "earlier"
+    )
+    coordinator.data = {"car-1": earlier}
+
+    def change(condition):
+        condition.climate.target_temperature_c = 23.0
+        return condition
+
+    async def reject(vehicle_id, command_id):
+        report = VehicleCondition(
+            car_id="car-1", vin="", last_updated_timestamp=2000,
+            climate=ClimateCondition(
+                inside_temperature_c=18.0, target_temperature_c=21.5 if has_new_target else None
+            ),
+        )
+        coordinator.async_set_updated_data(
+            {"car-1": coordinator._apply_optimistic_hold("car-1", report)}
+        )
+        return CommandResult(status=CommandResultStatus.FAILED, code=-1)
+
+    client.control_result_status = reject
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_execute_command(
+            "car-1", AsyncMock(return_value="rejected"), optimistic_update=change,
+            timeout=1.0, interval=0.01,
+        )
+    climate = coordinator.data["car-1"].climate
+    assert climate.inside_temperature_c == 18.0
+    assert climate.target_temperature_c == (21.5 if has_new_target else 20.0)
+    assert climate.power_on is True
+    assert coordinator._optimistic_holds["car-1"]["climate.power_on"].owner == "earlier"
+
+
+async def test_refresh_started_before_command_cannot_confirm_its_hold():
+    client = _FakeIntlClient([])
+    original = VehicleCondition(
+        car_id="car-1", vin="", last_updated_timestamp=1000,
+        climate=ClimateCondition(power_on=False),
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": original})
+    fetch_started = time.monotonic()
+    updated = original.model_copy(deep=True)
+    updated.climate.power_on = True
+    coordinator._register_optimistic_hold(
+        "car-1", original.model_dump(), updated.model_dump(), "accepted"
+    )
+    report = original.model_copy(deep=True)
+    report.last_updated_timestamp = 2000
+
+    merged = coordinator._apply_optimistic_hold("car-1", report, fetch_started=fetch_started)
+
+    assert merged.climate.power_on is True
+    entry = coordinator._optimistic_holds["car-1"]["climate.power_on"]
+    assert not entry.received_observation
+
+
+async def test_ca_rejection_recovers_with_new_cac_for_same_access_token():
+    client = _FakeIntlClient([])
+    current_access = client.access_token
+    client.cac_token = "old-test-cac"
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [Vehicle(car_id="car-1", vin="", protocol_type="MQTT")]
+
+    unavailable = MazdaAPIError("Missing or unavailable", code="APIGW_1_7_02_001")
+    unavailable._request_session = (current_access, client.cac_token)
+    client.mqtt_condition = AsyncMock(side_effect=[unavailable, _current_condition()])
+    client.get_vehicle_condition = AsyncMock()
+
+    async def refresh(*, force, rejected_session):
+        assert force
+        assert rejected_session == (current_access, "old-test-cac")
+        client.cac_token = "new-test-cac"
+        return AuthToken(access_token=current_access, cac_token=client.cac_token)
+
+    client.refresh_tokens = refresh
+    await coordinator._async_with_session_retry(
+        lambda: coordinator._async_fetch_condition("car-1")
+    )
+
+    assert client.mqtt_condition.await_count == 2
+    client.get_vehicle_condition.assert_not_awaited()
+
+
+async def test_failed_vehicle_keeps_data_published_while_other_vehicle_loads():
+    client = _FakeIntlClient([])
+    original = _current_condition()
+    coordinator, _ = _coordinator(client, data={"car-1": original})
+    coordinator.vehicles = [Vehicle(car_id=key, vin="") for key in ("car-1", "car-2")]
+    coordinator._async_maybe_refresh_vehicles = AsyncMock()
+    coordinator._async_maybe_fetch_capabilities = AsyncMock()
+    coordinator._async_maybe_fetch_battery_plan = AsyncMock()
+    latest = original.model_copy(deep=True)
+    latest.climate.power_on = True
+
+    async def fetch(vehicle_id):
+        if vehicle_id == "car-1":
+            raise MazdaConnectionError("offline")
+        coordinator.async_set_updated_data({"car-1": latest})
+        return VehicleCondition(car_id=vehicle_id, vin="")
+
+    coordinator._async_fetch_condition = fetch
+    data = await coordinator._async_fetch()
+
+    assert data["car-1"] is latest
+    assert data["car-2"].car_id == "car-2"
+
+
+async def test_confirmation_respects_retry_after_within_budget():
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    client.control_result_status = AsyncMock(
+        side_effect=[
+            MazdaRateLimitError("wait", retry_after=0.005),
+            CommandResult(status=CommandResultStatus.FAILED, code=-1),
+        ]
+    )
+    submit = AsyncMock(return_value="cmd-1")
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_execute_command("car-1", submit, timeout=1, interval=0.001)
+
+    submit.assert_awaited_once()
+    assert client.control_result_status.await_count == 2
+
+
+async def test_real_observation_within_same_epoch_second_can_be_restored():
+    client = _FakeIntlClient([])
+    original = VehicleCondition(
+        car_id="car-1", vin="", last_updated_timestamp=1760000000,
+        raw_data={"lastUpdatedAt": 1760000000100},
+        climate=ClimateCondition(target_temperature_c=20),
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": original})
+    optimistic = original.model_copy(deep=True)
+    optimistic.climate.target_temperature_c = 23.0
+    coordinator._register_optimistic_hold(
+        "car-1", original.model_dump(), optimistic.model_dump(), "failed",
+        observed_at=1760000000100,
+    )
+    report = original.model_copy(deep=True)
+    report.raw_data["lastUpdatedAt"] = 1760000000900
+    report.climate.target_temperature_c = 21.0
+
+    assert coordinator._condition_is_fresh(report, optimistic)
+    coordinator.async_set_updated_data(
+        {"car-1": coordinator._apply_optimistic_hold("car-1", report)}
+    )
+    coordinator._restore_condition("car-1", "failed")
+
+    assert coordinator.data["car-1"].climate.target_temperature_c == 21.0

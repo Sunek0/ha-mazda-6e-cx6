@@ -1934,7 +1934,9 @@ async def test_logout_invalidates_the_cached_mqtt_token():
     client.user_id = "user-1"
     await client.get_mqtt_token()
     await client.logout()
+    assert client.user_id is None
     client.access_token = "test_token_123"
+    client.user_id = "user-1"
     await client.get_mqtt_token()
     await client.close()
 
@@ -4980,3 +4982,251 @@ async def test_rest_gun_flags_treat_one_as_connected():
     assert condition.battery.charger_connected is True
     assert condition.battery.ac_gun_connected is True
     assert condition.battery.dc_gun_connected is False
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "error"),
+    [
+        (200, "APP_1_1_02_003", MazdaAuthError),
+        (401, "TRANSPORT_AUTH", MazdaAuthError),
+        (403, "ACCESS_DENIED", MazdaAuthError),
+        (429, "RATE_LIMIT", MazdaRateLimitError),
+        (503, "APP_1_1_02_003", MazdaAPIError),
+    ],
+)
+async def test_structured_http_errors_preserve_metadata(status, code, error):
+    client = _client(
+        lambda request: httpx.Response(
+            status, json={"code": code, "msg": "Request declined"},
+            headers={"Retry-After": "45"},
+        )
+    )
+    try:
+        with pytest.raises(error) as caught:
+            await client.request_email_code(EMAIL)
+        assert type(caught.value) is error
+        assert caught.value.status_code == status
+        assert caught.value.code == code
+        assert "Request declined" in str(caught.value)
+        if error is MazdaRateLimitError:
+            assert caught.value.retry_after == 45
+    finally:
+        await client.close()
+
+
+async def test_refresh_reuses_session_for_late_rejection():
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"data": {"token": "new_access_token"}})
+
+    client = _client(respond)
+    client.access_token = "old_access_token"
+    client.refresh_token = "test_refresh_token"
+    try:
+        first = await client.refresh_tokens(force=True, rejected_token="old_access_token")
+        second = await client.refresh_tokens(force=True, rejected_token="old_access_token")
+        assert first == second
+        assert calls == [MAZDA_REFRESH_TOKEN]
+    finally:
+        await client.close()
+
+
+async def test_refresh_cannot_repopulate_session_after_logout():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request):
+        if request.url.path == MAZDA_REFRESH_TOKEN:
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={"data": {"token": "late_access_token"}})
+        assert request.url.path == MAZDA_LOGOUT
+        return httpx.Response(200, json={"success": True})
+
+    client = _client(respond)
+    client.access_token = "old_access_token"
+    client.refresh_token = "test_refresh_token"
+    refresh = asyncio.create_task(client.refresh_tokens())
+    try:
+        await started.wait()
+        await client.logout()
+        release.set()
+        with pytest.raises(MazdaAuthError, match="session changed"):
+            await refresh
+        assert client.access_token is None
+        assert client.refresh_token is None
+    finally:
+        release.set()
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "failure_status, message, error",
+    [
+        (503, "rcToken expired", MazdaAPIError),
+        (200, "Request declined", MazdaAPIError),
+        (401, "Cannot determine whether rcToken is expired", MazdaCommandAuthError),
+    ],
+)
+async def test_command_does_not_retry_ambiguous_submission(failure_status, message, error):
+    private_pem, public_key = _login_keypair()
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(
+                200, json={"data": _encrypted_serial(public_key, "SN123")}
+            )
+        return httpx.Response(failure_status, json={"success": False, "msg": message})
+
+    client = _client(respond)
+    client.access_token = "test_access_token"
+    client.private_key_pem = private_pem
+    client.rc_token = "test_rc_token"
+    client.control_pin = "123456"
+    try:
+        with pytest.raises(error):
+            await client.control_doors("car-1", True)
+        assert paths == [MAZDA_GET_SERIAL_NO, MAZDA_CONTROL_DOORS]
+    finally:
+        await client.close()
+
+
+async def test_concurrent_commands_keep_their_own_pin_token(monkeypatch):
+    client = _client(lambda request: pytest.fail("unexpected network call"))
+    client.access_token = "test_access_token"
+    client.private_key_pem = "test_private_key"
+    client.rc_token = "stored_rc_token"
+    reached_serial = asyncio.Event()
+    proceed = asyncio.Event()
+    submitted = []
+
+    async def exchange(pin):
+        return f"token_for_{pin}"
+
+    async def serial(serial_type):
+        reached_serial.set()
+        await proceed.wait()
+        return "encrypted_serial"
+
+    async def request(path, json_data, *, auth_required, sensitive_values):
+        submitted.append((json_data["vehicleId"], json_data["rcToken"]))
+        return {"commandId": "test-command"}
+
+    monkeypatch.setattr(client, "_exchange_control_code", exchange)
+    monkeypatch.setattr(client, "get_serial_data", serial)
+    monkeypatch.setattr(client, "decrypt_serial_no", lambda value: "serial")
+    monkeypatch.setattr(client, "sign_payload", lambda *args, **kwargs: "signature")
+    monkeypatch.setattr(client, "_request", request)
+    first = asyncio.create_task(client.control_doors("car-1", True, pin="111111"))
+    try:
+        await reached_serial.wait()
+        second = asyncio.create_task(client.control_doors("car-2", True, pin="222222"))
+        proceed.set()
+        await asyncio.gather(first, second)
+        assert dict(submitted) == {"car-1": "token_for_111111", "car-2": "token_for_222222"}
+        assert client.rc_token == "stored_rc_token"
+    finally:
+        proceed.set()
+        await client.close()
+
+
+@pytest.mark.parametrize("error", [OSError("private-broker-id"), EOFError("private-broker-id")])
+async def test_mqtt_transport_errors_omit_broker_details(monkeypatch, error):
+    from unittest.mock import AsyncMock
+
+    client = _client(lambda request: pytest.fail("unexpected network call"))
+    monkeypatch.setattr(client, "get_mqtt_config", AsyncMock(return_value={}))
+    monkeypatch.setattr(client, "get_mqtt_token", AsyncMock(return_value="test-mqtt-token"))
+    monkeypatch.setattr(client, "_read_mqtt_params", AsyncMock(side_effect=error))
+
+    try:
+        with pytest.raises(MazdaAPIError) as caught:
+            await client.mqtt_condition("car-1")
+        assert "private-broker-id" not in str(caught.value)
+    finally:
+        await client.close()
+
+
+async def test_rejected_http_request_records_sent_session_without_logging_it():
+    client = None
+
+    def respond(request):
+        client.access_token = "test-new-access"
+        client.cac_token = "test-new-cac"
+        return httpx.Response(401, json={"msg": "test-old-access test-old-cac"})
+
+    client = _client(respond)
+    client.access_token = "test-old-access"
+    client.cac_token = "test-old-cac"
+    try:
+        with pytest.raises(MazdaAuthError) as caught:
+            await client._request(MAZDA_GET_VEHICLE_CONDITION, auth_required=True)
+        assert caught.value._request_session == ("test-old-access", "test-old-cac")
+        assert "test-old-access" not in repr(caught.value)
+        assert "test-old-cac" not in repr(caught.value)
+    finally:
+        await client.close()
+
+
+async def test_control_token_retry_is_exhausted_after_one_resubmission():
+    private_pem, public_key = _login_keypair()
+    counts = {"check": 0, "send": 0}
+
+    def respond(request):
+        if request.url.path == MAZDA_GET_SERIAL_NO:
+            return httpx.Response(200, json={"data": _encrypted_serial(public_key, "SN123")})
+        if request.url.path == MAZDA_GET_SECURITY_CODE_STATUS:
+            return httpx.Response(200, json={"data": {}})
+        if request.url.path == MAZDA_CHECK_CONTROL_CODE:
+            counts["check"] += 1
+            return httpx.Response(200, json={"data": {"rcToken": "new-rc-token"}})
+        assert request.url.path == MAZDA_CONTROL_DOORS
+        counts["send"] += 1
+        return httpx.Response(200, json={"success": False, "msg": "rcToken expired"})
+
+    client = _client(respond)
+    client.access_token = "test_access_token"
+    client.private_key_pem = private_pem
+    client.rc_token = "previous-rc-token"
+    client.control_pin = "123456"
+    try:
+        with pytest.raises(MazdaAPIError, match="control token rejected"):
+            await client.control_doors("car-1", True)
+        assert counts == {"check": 1, "send": 2}
+    finally:
+        await client.close()
+
+
+async def test_replacing_session_during_pin_status_prevents_pin_verification():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    paths = []
+
+    async def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == MAZDA_GET_SECURITY_CODE_STATUS:
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={"data": {}})
+        if request.url.path == MAZDA_LOGOUT:
+            return httpx.Response(200, json={"success": True})
+        pytest.fail("The old account's PIN must not be sent")
+
+    client = _client(respond)
+    client.access_token = "test_session_a"
+    check_pin = asyncio.create_task(client.check_control_code("123456"))
+    try:
+        await started.wait()
+        await client.logout()
+        client.access_token = "test_session_b"
+        release.set()
+        with pytest.raises(MazdaCommandAuthError, match="session changed"):
+            await check_pin
+        assert paths == [MAZDA_GET_SECURITY_CODE_STATUS, MAZDA_LOGOUT]
+    finally:
+        release.set()
+        await client.close()

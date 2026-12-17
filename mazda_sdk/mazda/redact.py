@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 _REDACTED = "[redacted]"
 _MAX_STRING_LENGTH = 500
 _VDP_TOPIC_PREFIX = "$vdp/"
-_JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]+$")
+_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]+\b")
+_TOPIC_DEVICE = re.compile(r"""(\$vdp/)[^/\s"'?,]+""")
+_REQUEST_PREFIX = re.compile(r"\b[\w-]+_(?=\d{10,}\b)")
+_URL = re.compile(r"""https?://[^\s"'<>]+""", re.IGNORECASE)
+_LABELLED_VALUE = re.compile(
+    r"""(?ix)\b((?:command|vehicle|device|user)[_-]?id|vin|"""
+    r"""(?:access|refresh|rc|cac|auth)[_-]?token|password|pin|email)"""
+    r"""(['"]?\s*[:=]\s*['"]?)[^\s'",;}]+"""
+)
 _SAFE_HEADER_KEYS = (
     "selectcountry",
     "appversion",
@@ -28,8 +37,14 @@ _SENSITIVE_EXACT_KEYS = {
     "brokerurl",
     "cac_token",
     "cactoken",
+    "cacuserid",
+    "causerid",
     "car_id",
     "carid",
+    "carname",
+    "car_num",
+    "command_id",
+    "commandid",
     "cid",
     "clientid",
     "control_pin",
@@ -49,6 +64,8 @@ _SENSITIVE_EXACT_KEYS = {
     "lon",
     "longitude",
     "mobile",
+    "nickname",
+    "thuid",
     "otp",
     "passwd",
     "password",
@@ -90,6 +107,8 @@ _SENSITIVE_KEY_PARTS = (
     "latitude",
     "longitude",
     "mobile",
+    "nickname",
+    "thuid",
     "password",
     "passwd",
     "pem",
@@ -123,7 +142,26 @@ def is_sensitive_key(key: Any) -> bool:
     )
 
 
-def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> Any:
+def redact_text(
+    value: str, secrets: Iterable[str | None] = (), max_string_length: int = _MAX_STRING_LENGTH
+) -> str:
+    """Sanitize free text before including it in an error or log."""
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= 4:
+            value = value.replace(secret, _REDACTED)
+    value = _JWT.sub(_REDACTED, value)
+    value = _URL.sub(_REDACTED, value)
+    value = _TOPIC_DEVICE.sub(r"\1" + _REDACTED, value)
+    value = _REQUEST_PREFIX.sub(_REDACTED + "_", value)
+    value = _LABELLED_VALUE.sub(r"\1\2" + _REDACTED, value)
+    if len(value) > max_string_length:
+        return f"{value[:max_string_length]}...[truncated {len(value) - max_string_length} chars]"
+    return value
+
+
+def redact_for_log(
+    value: Any, max_string_length: int = _MAX_STRING_LENGTH, *, secrets: Iterable[str | None] = ()
+) -> Any:
     """Return a redacted, log-safe copy of an API payload.
 
     ``max_string_length`` bounds every string in the copy. The log default is
@@ -132,23 +170,16 @@ def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> A
     if isinstance(value, dict):
         return {
             key: _REDACTED if is_sensitive_key(key) else redact_for_log(
-                item, max_string_length
+                item, max_string_length, secrets=secrets
             )
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [redact_for_log(item, max_string_length) for item in value]
+        return [redact_for_log(item, max_string_length, secrets=secrets) for item in value]
     if isinstance(value, tuple):
-        return tuple(redact_for_log(item, max_string_length) for item in value)
+        return tuple(redact_for_log(item, max_string_length, secrets=secrets) for item in value)
     if isinstance(value, str):
-        if _JWT.match(value):
-            return _REDACTED
-        if len(value) > max_string_length:
-            return (
-                f"{value[:max_string_length]}"
-                f"...[truncated {len(value) - max_string_length} chars]"
-            )
-        return value
+        return redact_text(value, secrets, max_string_length)
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"
     return value

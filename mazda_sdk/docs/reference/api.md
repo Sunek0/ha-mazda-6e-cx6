@@ -314,7 +314,7 @@ without parsing it; a token without a readable `exp` never counts as expiring.
 
 ### 5.7 Token refresh
 
-`await client.refresh_tokens(force=False)` posts `{"refreshToken": ...}` to
+`await client.refresh_tokens(force=False, rejected_token=None, rejected_session=None)` posts `{"refreshToken": ...}` to
 `/cma-app-gw/cma-app-auth/api/auth/refresh-token`:
 
 - **Throttled** with a monotonic 30-minute window (`MAZDA_REFRESH_THROTTLE_SECONDS = 1800.0`),
@@ -729,7 +729,7 @@ Authentication and session:
 | `login_with_email_password(email, password, sales_country=None, pub_key=None, use_v2=True)` | Email/password login; v2 default, v1 fallback |
 | `logout()` | Clear the session (unverified remote call) |
 | `access_token_expires_soon(margin_seconds=300)` | JWT expiry check |
-| `refresh_tokens(force=False)` | Refresh the session tokens (throttled, single-flight) |
+| `refresh_tokens(force=False, rejected_token=None, rejected_session=None)` | Refresh the session tokens (throttled, single-flight) |
 
 Vehicles, telemetry and plans:
 

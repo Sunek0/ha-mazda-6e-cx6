@@ -1,7 +1,7 @@
 # Mazda SDK — full documentation
 
 > Generated file: do not edit by hand. Regenerate with
-> `python scripts/generate-llms-docs.py --sdk mazda`.
+> `python scripts/generate-llms-docs.py`.
 
 Async Python SDK for the Mazda 6e and CX-6e connected vehicles (the Changan Deepal L07 and S07 twins): CMA gateway REST telemetry, MQTT snapshots and signed remote commands.
 
@@ -307,8 +307,8 @@ LLM-friendly entry points:
 | [`llms.txt`](llms.txt) | Index of every document with one-line descriptions (llmstxt.org shape) |
 | [`llms-full.txt`](llms-full.txt) | Every document concatenated verbatim for ingestion |
 
-Regenerate them after changing any document with `python scripts/generate-llms-docs.py --sdk mazda`;
-the SDK suite fails when they go stale.
+Regenerate them after changing any document with `python scripts/generate-llms-docs.py`; the SDK
+suite fails when they go stale.
 
 Runnable examples:
 
@@ -511,7 +511,12 @@ it derives it from the private key.
 ```python
 if client.access_token_expires_soon():          # JWT exp within five minutes
     await client.refresh_tokens()
-await client.refresh_tokens(force=True)         # after an authentication rejection
+attempted_token = client.access_token
+try:
+    vehicles = await client.get_vehicles()
+except MazdaAuthError:
+    await client.refresh_tokens(force=True, rejected_token=attempted_token)
+    vehicles = await client.get_vehicles()
 ```
 
 - `access_token_expires_soon(margin_seconds=300)` parses the JWT `exp` claim lazily, so it works on
@@ -522,7 +527,8 @@ await client.refresh_tokens(force=True)         # after an authentication reject
 - A refresh is single-flight (concurrent callers share one outcome) and runs proactively when the
   access token is about to expire. A failed attempt also occupies the window, like the app
   interceptor does.
-- `force=True` bypasses the window after a `MazdaAuthError`.
+- `force=True` bypasses the window after a `MazdaAuthError`. Passing `rejected_token` lets the
+  SDK reuse the current session when another request has already rotated the rejected token.
 - Omitted fields in the refresh response keep their previous values; when the response carries no
   new CAC token the SDK logs a warning and the CA/MQTT bootstrap keeps the previous token. A
   successful refresh invalidates the cached MQTT auth token.
@@ -534,8 +540,8 @@ await client.refresh_tokens(force=True)         # after an authentication reject
 await client.logout()
 ```
 
-The local session (`access_token`, `refresh_token`, `cac_token`, `rc_token`, expiry) is cleared
-even when the remote call fails. Without an access token the call is a no-op. The logout request is
+The local credentials and cached control and MQTT credentials are cleared even when the remote
+call fails. A refresh started under the previous session cannot restore it. Without an access token the call is a no-op. The logout request is
 recovered from the app and **not verified live**
 ([reference](../reference/api.md#58-logout-unverified)).
 
@@ -1048,10 +1054,9 @@ except MazdaAPIError:
     condition = await client.get_vehicle_condition(vehicle.car_id, vin=vehicle.vin)
 ```
 
-## 7. Limitations
+## 7. One-shot limitations
 
-- One connection/read/close cycle per call: there is no background session or automatic reconnect.
-  Poll at your own cadence.
+- Each one-shot call performs one connection/read/close cycle. Poll at your own cadence.
 - The path is read-only: remote commands are always REST calls signed with the login keypair (see
   the [remote commands guide](remote-commands.md)); there is no MQTT command channel in the SDK.
 - The broker identity and topics come from the server configuration; the app templates are only a
@@ -1062,6 +1067,49 @@ except MazdaAPIError:
 - The CA gateway can reject the account; the call fails and the REST condition remains available.
 - Everything on this path is pending live validation with a real Mazda account (see the warning at
   the top).
+
+## 8. Subscribe to European live reports
+
+Use the persistent listener with the `prod_eu` environment after an initial REST read. It
+discovers eligibility from the vehicle's advertised cloud configuration, including vehicles that
+do not have the one-shot MQTT protocol label. For the duration of a listener, use
+`get_vehicle_condition()` for full reads to avoid competing broker sessions.
+
+```python
+import asyncio
+
+from mazda import MazdaLiveReport, MazdaLiveStatus
+
+
+def on_report(car_id: str, report: MazdaLiveReport) -> None:
+    apply_fields(car_id, report.fields, report.observed_at)
+
+
+def on_status(car_id: str, status: MazdaLiveStatus) -> None:
+    update_connection_health(car_id, status.state, status.failure)
+
+
+listener = client.live_telemetry(vehicles, on_report, on_status)
+task = asyncio.create_task(listener.run())
+try:
+    await run_periodic_rest_reconciliation()
+finally:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+```
+
+Cancel the task you created so shutdown also works before the listener starts. The example callbacks represent application logic. The SDK calls them on the listener's event loop
+and expects them to return promptly. A report contains only observed fields in `fields`, keyed by
+tuples such as `("battery", "soc_percentage")`. Use `observed_at` to compare observations in Unix
+seconds, with fractional seconds when available. `None` means the report had no usable timestamp.
+An online-only report may have an observation time while its vehicle condition's telemetry timestamp
+is empty. Reconcile this field independently.
+
+The SDK uses the advertised European telematics unit to bootstrap, shares compatible connections,
+validates TLS, and reconnects with fresh broker credentials. The connection status reports whether a
+vehicle is connecting, connected, reconnecting, unsupported or stopped, with sanitized failure
+categories and received report counters. This subscription implementation uses the community
+European MQTT reference and is covered by simulated connection tests.
 
 ## Next steps
 
@@ -1498,7 +1546,7 @@ without parsing it; a token without a readable `exp` never counts as expiring.
 
 ### 5.7 Token refresh
 
-`await client.refresh_tokens(force=False)` posts `{"refreshToken": ...}` to
+`await client.refresh_tokens(force=False, rejected_token=None, rejected_session=None)` posts `{"refreshToken": ...}` to
 `/cma-app-gw/cma-app-auth/api/auth/refresh-token`:
 
 - **Throttled** with a monotonic 30-minute window (`MAZDA_REFRESH_THROTTLE_SECONDS = 1800.0`),
@@ -1913,7 +1961,7 @@ Authentication and session:
 | `login_with_email_password(email, password, sales_country=None, pub_key=None, use_v2=True)` | Email/password login; v2 default, v1 fallback |
 | `logout()` | Clear the session (unverified remote call) |
 | `access_token_expires_soon(margin_seconds=300)` | JWT expiry check |
-| `refresh_tokens(force=False)` | Refresh the session tokens (throttled, single-flight) |
+| `refresh_tokens(force=False, rejected_token=None, rejected_session=None)` | Refresh the session tokens (throttled, single-flight) |
 
 Vehicles, telemetry and plans:
 

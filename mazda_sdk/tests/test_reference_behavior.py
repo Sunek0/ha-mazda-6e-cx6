@@ -248,6 +248,7 @@ async def test_diagnostics_redacts_vehicle_identifiers_and_plate():
         vehicles=[vehicle],
         data={"car-1": condition},
         vehicle_capabilities=lambda car_id: None,
+        live_telemetry_diagnostics=lambda car_id: {"state": "disabled", "rest_fallback": False},
     )
     entry = SimpleNamespace(
         data={CONF_EMAIL: "user@example.com", CONF_ACCESS_TOKEN: "secret"},

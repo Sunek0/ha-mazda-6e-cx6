@@ -295,8 +295,8 @@ LLM-friendly entry points:
 | [`llms.txt`](llms.txt) | Index of every document with one-line descriptions (llmstxt.org shape) |
 | [`llms-full.txt`](llms-full.txt) | Every document concatenated verbatim for ingestion |
 
-Regenerate them after changing any document with `python scripts/generate-llms-docs.py --sdk mazda`;
-the SDK suite fails when they go stale.
+Regenerate them after changing any document with `python scripts/generate-llms-docs.py`; the SDK
+suite fails when they go stale.
 
 Runnable examples:
 

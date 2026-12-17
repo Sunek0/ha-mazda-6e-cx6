@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -161,6 +162,8 @@ async def read_packet(reader: asyncio.StreamReader) -> tuple[int, bytes]:
         if not byte & 0x80:
             break
         multiplier *= 128
+        if multiplier > 128**3:
+            raise ValueError("Invalid MQTT remaining length.")
     return first, await reader.readexactly(remaining)
 
 
@@ -737,7 +740,7 @@ def _as_int(value: Any) -> Optional[int]:
         return None
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -757,9 +760,10 @@ def _as_float(value: Any) -> Optional[float]:
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _first(params: dict[str, Any], *keys: str) -> Any:
@@ -791,6 +795,21 @@ CHARGE_STATES = (
 CHARGING_STATES = frozenset({CHARGE_STATE_AC_CHARGING, CHARGE_STATE_DC_CHARGING})
 AC_GUN_STATES = frozenset({CHARGE_STATE_AC_CONNECTED, CHARGE_STATE_AC_CHARGING})
 DC_GUN_STATES = frozenset({CHARGE_STATE_DC_CONNECTED, CHARGE_STATE_DC_CHARGING})
+
+# THU live reports use a different enum from the CMA snapshot state.
+BATTERY_CHARGE_STATUS_LABELS = {
+    0: "not_charging",
+    1: "charging",
+    2: "completed",
+    3: "paused",
+    4: "waiting",
+}
+
+
+def _alternate_connector(value: Any) -> Optional[bool]:
+    code = _as_int(value)
+    return bool(code) if code in (0, 1) else None
+
 
 # The live car published 2538 A (and -2538) while parked after a DC session;
 # a reading whose absolute value exceeds the real-car bound is a raw glitch.
@@ -924,21 +943,28 @@ def _seat_vent_level(value: Any) -> Optional[int]:
     return _as_int(value)
 
 
-def _to_millis(value: Any) -> int:
-    if isinstance(value, (int, float)):
-        return int(value)
-    if isinstance(value, str) and value:
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return int(datetime.now(UTC).timestamp() * 1000)
+def observation_millis(value: Any) -> Optional[int]:
+    """Normalize an ISO observation time or epoch seconds/milliseconds."""
+    if isinstance(value, bool):
+        return None
+    numeric = _as_float(value) if isinstance(value, (int, float, str)) else None
+    if numeric is not None:
+        scaled = numeric if abs(numeric) >= 100_000_000_000 else numeric * 1000
+        return int(scaled) if abs(scaled) <= 253_402_300_799_999 else None
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         return int(parsed.timestamp() * 1000)
-    return int(datetime.now(UTC).timestamp() * 1000)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
-def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
+def normalize_mqtt_params(
+    params: dict[str, Any], *, partial: bool = False
+) -> dict[str, Any]:
     """Map MQTT parameter names into the shared international condition shape.
 
     Values keep the REST units (tenths for temperatures and humidity) so
@@ -946,22 +972,50 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
     """
     latest = _first(params, "lastUpdatedTime", "lastUpdatedAt", "latestDate")
     charge_status = _as_int(params.get("ChrgSts"))
+    alternate_charge_status = _as_int(params.get("batteryChargeStatus"))
+    uses_alternate_charge = (
+        charge_state(charge_status) is None
+        and alternate_charge_status in BATTERY_CHARGE_STATUS_LABELS
+    )
     ac_current, dc_current, active_current = charge_currents(
         _first(params, "BattACChrgInCurr", "battACChrgInCurr"),
         _first(params, "BattDCChrgInCurr", "battDCChrgInCurr"),
         charge_status,
     )
-    charge_con_status, ac_gun, dc_gun = charge_gun_flags(
-        charge_status,
-        ac_gun_value=params.get("acChargeGunConnectionState"),
-        dc_gun_value=_first(
-            params,
-            "dcDhargeGunConnectionState",
-            "dcChargeGunConnectionState",
-        ),
+    ac_gun_value = params.get("acChargeGunConnectionState")
+    dc_gun_value = _first(
+        params, "dcDhargeGunConnectionState", "dcChargeGunConnectionState"
     )
+    if uses_alternate_charge:
+        ac_gun = _alternate_connector(ac_gun_value)
+        dc_gun = _alternate_connector(dc_gun_value)
+        if ac_gun is True or dc_gun is True:
+            charge_con_status = True
+        elif ac_gun is False and dc_gun is False:
+            charge_con_status = False
+        else:
+            charge_con_status = None
+    else:
+        charge_con_status, ac_gun, dc_gun = charge_gun_flags(
+            charge_status, ac_gun_value=ac_gun_value, dc_gun_value=dc_gun_value
+        )
+        if partial and charge_con_status is False and None in (ac_gun, dc_gun):
+            charge_con_status = None
+    ac_status = _as_int(params.get("airStatus"))
+    defrost = _as_int(params.get("frontDefrostStatus"))
+    if partial:
+        ac_status = ac_status if ac_status in (0, 1) else None
+        defrost = {1: 0, 2: 1}.get(defrost)
+        if params.get("frontDefrosterSwitch") is not None:
+            switch = _as_int(params.get("frontDefrosterSwitch"))
+            defrost = (
+                switch if switch in (0, 1) and defrost in (None, switch) else None
+            )
+    last_updated = observation_millis(latest)
+    if last_updated is None and not partial:
+        last_updated = int(datetime.now(UTC).timestamp() * 1000)
     return {
-        "lastUpdatedAt": _to_millis(latest),
+        "lastUpdatedAt": last_updated,
         "vehicleStatus": {
             "soc": _as_int(_first(params, "soc", "socDsp", "remainPower")),
             "drvMileage": _as_int(
@@ -973,8 +1027,9 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
                 params.get("igniteCumulativeMileage")
             ),
             "engineSts": _as_int(params.get("engineStatus")),
-            "connectStatus": 1,
+            "connectStatus": _as_int(params.get("connectStatus")) if partial else 1,
             "powerStatus": _as_int(params.get("powerStatusFeedBack")),
+            "status": _as_int(params.get("carStatus")) if partial else None,
             "epbSts": _as_int(params.get("electronichandbrakeStatus")),
         },
         "hvac": {
@@ -986,19 +1041,30 @@ def normalize_mqtt_params(params: dict[str, Any]) -> dict[str, Any]:
             "remoteTemp": _as_float(params.get("airConditioningSetTemperature")) * 10
             if _as_float(params.get("airConditioningSetTemperature")) is not None
             else None,
-            "acStatus": _as_int(params.get("airStatus")),
-            "defrostStatus": _as_int(params.get("frontDefrostStatus")),
+            "acStatus": ac_status,
+            "defrostStatus": defrost,
             "insideAirQualityLevel": _as_int(params.get("airPurifierStatus")),
+            "insidePm25": _as_float(params.get("pm25")) if partial else None,
             "fanLevel": _as_int(params.get("airConditioningHairRatings")),
         },
         "charge": {
-            "chargeStatus": charge_status,
+            "chargeStatus": (
+                None if uses_alternate_charge
+                else charge_state(charge_status) if partial else charge_status
+            ),
+            "batteryChargeStatus": (
+                alternate_charge_status if uses_alternate_charge else None
+            ),
             "chargeConStatus": charge_con_status,
             "acChargeGunConnectStatus": ac_gun,
             "dcChargeGunConnectStatus": dc_gun,
             "acChargeCurrent": ac_current,
             "dcChargeCurrent": dc_current,
-            "chargeCurrent": active_current,
+            "chargeCurrent": (
+                active_current if active_current is not None or not partial
+                else clean_charge_current_magnitude(params.get("chargeCurrentVal"))
+            ),
+            "maxSocPercent": _as_int(params.get("chargeSoc")) if partial else None,
             "remainChargeTime": _as_charge_time(params.get("chargDeltMins")),
         },
         "fuel": {
@@ -1111,10 +1177,17 @@ MAPPED_MQTT_KEYS: frozenset[str] = frozenset(
         "airConditioningSetTemperature",
         "airStatus",
         "frontDefrostStatus",
+        "frontDefrosterSwitch",
         "airPurifierStatus",
         "airConditioningHairRatings",
         # Charging
         "ChrgSts",
+        "batteryChargeStatus",
+        "chargeSoc",
+        "chargeCurrentVal",
+        "pm25",
+        "carStatus",
+        "connectStatus",
         "acChargeGunConnectionState",
         "dcDhargeGunConnectionState",
         "dcChargeGunConnectionState",

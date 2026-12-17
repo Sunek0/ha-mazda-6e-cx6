@@ -134,4 +134,8 @@ async def async_get_config_entry_diagnostics(
             if condition.mqtt_raw_data
         },
     }
+    report["live_telemetry"] = {
+        label: coordinator.live_telemetry_diagnostics(car_id)
+        for car_id, label in labels.items()
+    }
     return async_redact_data(report, TO_REDACT)
